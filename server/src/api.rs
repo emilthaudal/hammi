@@ -127,8 +127,17 @@ async fn view(w: &mut World, member_id: i64) -> ApiResult<PetView> {
     })
 }
 
+/// Trimmed input. Postgres can't store NUL, and no name or passcode needs any other control character.
+fn clean_text<'a>(what: &str, raw: &'a str) -> ApiResult<&'a str> {
+    let text = raw.trim();
+    if text.chars().any(char::is_control) {
+        return Err(bad_request(&format!("{what} can't contain control characters")));
+    }
+    Ok(text)
+}
+
 fn clean_name(raw: &str, max: usize) -> ApiResult<String> {
-    let name = raw.trim();
+    let name = clean_text("name", raw)?;
     if name.is_empty() || name.chars().count() > max {
         return Err(bad_request(&format!("name must be 1–{max} characters")));
     }
@@ -148,7 +157,8 @@ struct LoginRes {
 }
 
 async fn login(State(s): State<Shared>, Json(req): Json<LoginReq>) -> ApiResult<Json<LoginRes>> {
-    let Some(household_id) = db::household_by_code(&s.pool, req.passcode.trim()).await? else {
+    let passcode = clean_text("passcode", &req.passcode)?;
+    let Some(household_id) = db::household_by_code(&s.pool, passcode).await? else {
         return Err(ApiError(StatusCode::UNAUTHORIZED, "that's not the passcode".into()));
     };
     let name = clean_name(&req.name, 24)?;

@@ -188,7 +188,8 @@ Auth is one shared passcode per household. Logging in with it and a name gives a
 |---|---|---|
 | `PORT` | `8080` | |
 | `DATABASE_URL` | — | required, Postgres |
-| `LEGACY_SQLITE_PATH` | `DATABASE_PATH` | first start only: SQLite database to import, empty for none. `DATABASE_PATH` is `/data/hammi-v2.db` in the container |
+| `LEGACY_SQLITE_PATH` | `DATABASE_PATH` | first start only: SQLite database to import, empty for a new egg. `DATABASE_PATH` is `/data/hammi-v2.db` in the container; without either the server refuses to start |
+| `LEGACY_ALLOW_STALE` | — | first start only: the exact `last_tick` of an old pet to import although it isn't from the last hour. The error that refuses it shows the value; remove it afterwards |
 | `HAMMI_PASSCODE` | — | first start only, and required then |
 | `HAMMI_TZ` | `Europe/Copenhagen` | first start only: sleep schedule and quiet hours |
 | `VAPID_PRIVATE_KEY` / `VAPID_PUBLIC_KEY` | — | generate with `hammi-server gen-vapid`; push is disabled when unset |

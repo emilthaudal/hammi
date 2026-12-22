@@ -7,17 +7,24 @@ mod push;
 mod setup;
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use sqlx::Connection;
+use tokio::time::timeout;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
 use db::World;
 use notify::Note;
 use push::{Delivery, Pusher};
+
+/// How long to keep trying to reach Postgres at startup.
+const CONNECT_PATIENCE: StdDuration = StdDuration::from_secs(180);
+/// How long the ticker waits for Postgres before it gives up on one household.
+const TICK_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 
 /// Wall clock, optionally sped up for local testing with HAMMI_SPEED.
 pub struct Clock {
@@ -59,13 +66,7 @@ async fn main() -> Result<()> {
     };
 
     let database_url = std::env::var("DATABASE_URL").context("DATABASE_URL must be set")?;
-    // Give up on a stuck lock instead of queueing behind it forever.
-    let options = database_url.parse::<PgConnectOptions>()?.options([("lock_timeout", "10s")]);
-    let pool = PgPoolOptions::new()
-        .acquire_timeout(std::time::Duration::from_secs(5))
-        .connect_with(options)
-        .await
-        .context("connecting to Postgres")?;
+    let pool = connect(&database_url).await.context("connecting to Postgres")?;
     sqlx::migrate!().run(&pool).await?;
     setup::first_household(&pool, &clock).await.context("first setup failed, nothing was saved")?;
 
@@ -93,25 +94,63 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Connect to Postgres, waiting out a short outage.
+async fn connect(database_url: &str) -> Result<PgPool> {
+    let options = database_url.parse::<PgConnectOptions>()?.options([
+        // Give up on a stuck lock instead of queueing behind it forever.
+        ("lock_timeout", "10s"),
+        // Let go of a pet's lock when the connection that holds it is lost without Postgres noticing.
+        ("idle_in_transaction_session_timeout", "30s"),
+    ]);
+    // sqlx pings a connection before taking it back, without a time limit: a dead one would use up its place for good.
+    let pool_options = PgPoolOptions::new().acquire_timeout(StdDuration::from_secs(5)).after_release(|conn, _| {
+        Box::pin(async move {
+            timeout(StdDuration::from_secs(5), conn.ping()).await.map_err(|_| sqlx::Error::PoolTimedOut)??;
+            Ok(true)
+        })
+    });
+    let started = Instant::now();
+    loop {
+        match pool_options.clone().connect_with(options.clone()).await {
+            Ok(pool) => return Ok(pool),
+            Err(e) if started.elapsed() < CONNECT_PATIENCE => {
+                tracing::warn!("can't reach Postgres yet, trying again: {e}");
+                tokio::time::sleep(StdDuration::from_secs(2)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 /// Once a minute (of game time): advance every household's pet and send any due notifications.
 async fn ticker(state: Shared) {
-    let period = std::time::Duration::from_secs_f64((60.0 / state.clock.speed).max(0.05));
+    let period = StdDuration::from_secs_f64((60.0 / state.clock.speed).max(0.05));
     let mut interval = tokio::time::interval(period);
     loop {
         interval.tick().await;
-        let households: Vec<i64> = match sqlx::query_scalar("SELECT id FROM households ORDER BY id").fetch_all(&state.pool).await {
-            Ok(ids) => ids,
-            Err(e) => {
+        let list = sqlx::query_scalar("SELECT id FROM households ORDER BY id").fetch_all(&state.pool);
+        let households: Vec<i64> = match timeout(TICK_TIMEOUT, list).await {
+            Ok(Ok(ids)) => ids,
+            Ok(Err(e)) => {
                 tracing::error!("listing households failed: {e:#}");
+                continue;
+            }
+            Err(_) => {
+                tracing::error!("listing households timed out");
                 continue;
             }
         };
         for id in households {
             // In a task of its own, so that even a panic only affects this household.
-            match tokio::spawn(tick(state.clone(), id)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::error!("tick failed for household {id}: {e:#}"),
-                Err(e) => tracing::error!("tick failed for household {id}: {e}"),
+            let mut task = tokio::spawn(tick(state.clone(), id));
+            match timeout(TICK_TIMEOUT, &mut task).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(e))) => tracing::error!("tick failed for household {id}: {e:#}"),
+                Ok(Err(e)) => tracing::error!("tick failed for household {id}: {e}"),
+                Err(_) => {
+                    task.abort();
+                    tracing::error!("tick timed out for household {id}");
+                }
             }
         }
     }

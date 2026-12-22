@@ -52,7 +52,7 @@ impl Pusher {
         match res.status().as_u16() {
             200..=299 => Ok(Delivery::Sent),
             404 | 410 => Ok(Delivery::Gone),
-            code => anyhow::bail!("push service returned {code}: {}", res.text().await.unwrap_or_default()),
+            code => anyhow::bail!("push service returned {code}"),
         }
     }
 }

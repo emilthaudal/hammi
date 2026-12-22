@@ -44,8 +44,12 @@ impl Server {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
-        let child = Command::new(env!("CARGO_BIN_EXE_hammi-server"))
-            .env_clear()
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hammi-server"));
+        command.env_clear();
+        if !env.iter().any(|(key, _)| *key == "DATABASE_PATH") {
+            command.env("LEGACY_SQLITE_PATH", "");
+        }
+        let child = command
             .env("DATABASE_URL", database_url)
             .env("PORT", port.to_string())
             .env("HAMMI_PASSCODE", "secret-code")
@@ -77,6 +81,15 @@ impl Server {
 
     fn log(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap()
+    }
+
+    /// Wait for a server that refuses to start, and return its log.
+    async fn refused(mut self) -> String {
+        let exit = tokio::time::timeout(Duration::from_secs(20), self.child.wait()).await;
+        let log = self.log();
+        assert!(!exit.unwrap_or_else(|_| panic!("still running:\n{log}")).unwrap().success(), "{log}");
+        assert!(log.contains("nothing was saved") && !log.contains("listening"), "{log}");
+        log
     }
 
     async fn stop(mut self) {
@@ -205,8 +218,8 @@ fn micros(s: &str) -> DateTime<Utc> {
 async fn imports_everything_from_sqlite_once() {
     let (url, pg) = database().await;
     let dir = tempfile::tempdir().unwrap();
-    // Up to date for another hour, so the running server leaves the pet exactly as imported.
-    let pet = adult(Utc::now() + chrono::Duration::hours(1));
+    // A little ahead, so the running server leaves the pet exactly as imported.
+    let pet = adult(Utc::now() + chrono::Duration::minutes(4));
     let notify = json!({
         "last_sent": "2026-05-20T08:00:00Z", "last_by_kind": { "hungry": "2026-05-20T08:00:00Z" }, "pending": []
     });
@@ -275,6 +288,8 @@ async fn imports_everything_from_sqlite_once() {
     other.stop().await;
     assert_eq!(log.matches("imported the pet").count(), 1);
     assert!(log.contains("3 member(s), 5 event(s), 3 session(s), 3 gift(s), 2 treasure(s), 2 push subscription(s), 1 special day(s)"));
+    let wal_bytes = before.iter().find(|(f, _)| f.to_str().unwrap().ends_with("-wal")).unwrap().1.len();
+    assert!(log.contains(&format!("last_tick {}, WAL {wal_bytes} bytes", imported.0["last_tick"].as_str().unwrap())));
     for secret in ["secret", "Emil", "emil", "Søren", "Nibbles", "push.example", "token-of"] {
         assert!(!log.contains(secret), "{secret} is in the log:\n{log}");
     }
@@ -305,48 +320,243 @@ async fn imports_everything_from_sqlite_once() {
 #[tokio::test]
 async fn a_bad_legacy_file_stops_the_server_and_leaves_postgres_empty() {
     fn break_with(sql: &'static str) -> impl Fn(&Path) {
-        move |path| rusqlite::Connection::open(path).unwrap().execute_batch(sql).unwrap()
+        // Out of WAL mode, because closing the file removes the WAL.
+        move |path| {
+            let db = rusqlite::Connection::open(path).unwrap();
+            db.execute_batch(sql).unwrap();
+            db.execute_batch("PRAGMA journal_mode = DELETE").unwrap();
+        }
     }
     type Break = Box<dyn Fn(&Path)>;
-    let cases: Vec<(&str, Break)> = vec![
-        ("missing", Box::new(|path| std::fs::remove_file(path).unwrap())),
-        ("empty", Box::new(|path| {
+    let cases: Vec<(&str, &str, Break)> = vec![
+        ("missing", "copying", Box::new(|path| std::fs::remove_file(path).unwrap())),
+        ("empty", "reading the pet", Box::new(|path| {
             std::fs::write(path, "").unwrap();
             std::fs::remove_file(format!("{}-wal", path.display())).unwrap();
         })),
-        ("not a database", Box::new(|path| std::fs::write(path, "not a database".repeat(1000)).unwrap())),
-        ("damaged page", Box::new(|path| {
-            break_with("PRAGMA wal_checkpoint(TRUNCATE)")(path);
+        ("not a database", "not a database", Box::new(|path| std::fs::write(path, "not a database".repeat(1000)).unwrap())),
+        ("damaged page", "integrity check", Box::new(|path| {
+            break_with("")(path);
             let mut bytes = std::fs::read(path).unwrap();
             let events_text = bytes.windows(14).position(|w| w == b"Hammi hatched!").unwrap();
             let page = events_text / 4096 * 4096;
             bytes[page..page + 100].fill(0xff);
             std::fs::write(path, bytes).unwrap();
         })),
-        ("no pet", Box::new(break_with("DELETE FROM world"))),
-        ("unreadable pet", Box::new(break_with("UPDATE world SET pet = '{}'"))),
-        ("unreadable last event", Box::new(break_with("UPDATE events SET at = 'yesterday' WHERE id = 5"))),
+        ("no pet", "reading the pet", Box::new(break_with("DELETE FROM world"))),
+        ("unreadable pet", "parsing the pet", Box::new(break_with("UPDATE world SET pet = '{}'"))),
+        ("unreadable last event", "SELECT at, who, text", Box::new(break_with("UPDATE events SET at = 'yesterday' WHERE id = 5"))),
+        ("missing WAL", "-wal is missing", Box::new(|path| std::fs::remove_file(format!("{}-wal", path.display())).unwrap())),
         // Read fine, but refused by Postgres after most rows are in.
-        ("impossible subscription", Box::new(break_with("UPDATE push_subs SET auth = char(0)"))),
+        ("impossible subscription", "invalid byte sequence", Box::new(break_with("UPDATE push_subs SET auth = char(0)"))),
     ];
-    for (case, break_it) in cases {
+    for (case, error, break_it) in cases {
         let (url, pg) = database().await;
         let dir = tempfile::tempdir().unwrap();
-        let path = legacy_sqlite(dir.path(), &adult(Utc::now()), &json!({ "last_sent": null, "last_by_kind": {}, "pending": [] }));
+        let path = legacy_sqlite(dir.path(), &adult(Utc::now()), &serde_json::from_str(NO_NOTIFY).unwrap());
         break_it(&path);
         let before = snapshot(&path);
 
-        let mut server = Server::spawn(&url, &[("LEGACY_SQLITE_PATH", path.to_str().unwrap())]);
-        let status = tokio::time::timeout(Duration::from_secs(20), server.child.wait()).await.expect(case).unwrap();
-        assert!(!status.success(), "{case}");
-        let log = server.log();
-        assert!(log.contains("nothing was saved") && !log.contains("listening"), "{case}:\n{log}");
+        let log = Server::spawn(&url, &[("LEGACY_SQLITE_PATH", path.to_str().unwrap())]).refused().await;
+        assert!(log.contains(error), "{case}:\n{log}");
         assert!(snapshot(&path) == before, "{case}: the original files are untouched");
         for table in ["households", "members", "sessions", "pets", "events", "gifts", "treasures", "push_subs"] {
             let sql = sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}"));
             let count: i64 = sqlx::query_scalar(sql).fetch_one(&pg).await.unwrap();
             assert_eq!(count, 0, "{case}: {table}");
         }
+    }
+}
+
+const NO_NOTIFY: &str = r#"{ "last_sent": null, "last_by_kind": {}, "pending": [] }"#;
+
+async fn pets(pg: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM pets").fetch_one(pg).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_stale_pet_is_only_imported_with_its_exact_last_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let pet = adult(Utc::now() - chrono::Duration::minutes(61));
+    let last_tick = pet["last_tick"].as_str().unwrap();
+    let path = legacy_sqlite(dir.path(), &pet, &serde_json::from_str(NO_NOTIFY).unwrap());
+    let path = ("DATABASE_PATH", path.to_str().unwrap());
+
+    let (url, pg) = database().await;
+    let log = Server::spawn(&url, &[path]).refused().await;
+    assert!(log.contains(&format!("LEGACY_ALLOW_STALE={last_tick}")), "{log}");
+    let other = (Utc::now() - chrono::Duration::minutes(62)).to_rfc3339();
+    Server::spawn(&url, &[path, ("LEGACY_ALLOW_STALE", &other)]).refused().await;
+    assert_eq!(pets(&pg).await, 0);
+    Server::start(&url, &[path, ("LEGACY_ALLOW_STALE", last_tick)]).await.stop().await;
+    assert_eq!(pets(&pg).await, 1);
+
+    // After that release, the same file and an empty Postgres.
+    let (url, pg) = database().await;
+    Server::spawn(&url, &[path]).refused().await;
+    assert_eq!(pets(&pg).await, 0);
+
+    let dir = tempfile::tempdir().unwrap();
+    let pet = adult(Utc::now() + chrono::Duration::hours(1));
+    let path = legacy_sqlite(dir.path(), &pet, &serde_json::from_str(NO_NOTIFY).unwrap());
+    let log = Server::spawn(&url, &[("DATABASE_PATH", path.to_str().unwrap())]).refused().await;
+    assert!(log.contains("not its latest state"), "a pet from the future:\n{log}");
+}
+
+#[tokio::test]
+async fn a_damaged_wal_does_not_bring_back_an_older_pet() {
+    let dir = tempfile::tempdir().unwrap();
+    // Three hours old in the main file, current in the WAL.
+    let old = adult(Utc::now() - chrono::Duration::hours(3));
+    let path = legacy_sqlite(dir.path(), &old, &serde_json::from_str(NO_NOTIFY).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    db.execute("UPDATE world SET pet = ?1", [adult(Utc::now()).to_string()]).unwrap();
+
+    type Damage = fn(&mut Vec<u8>);
+    let cases: [(&str, Damage); 4] = [
+        ("intact", |_| {}),
+        ("truncated", |wal| wal.truncate(wal.len() - 1)),
+        ("empty", |wal| wal.clear()),
+        ("bit flipped", |wal| *wal.last_mut().unwrap() ^= 1),
+    ];
+    for (case, damage) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("hammi.db");
+        std::fs::copy(&path, &copy).unwrap();
+        let mut wal = std::fs::read(format!("{}-wal", path.display())).unwrap();
+        damage(&mut wal);
+        std::fs::write(format!("{}-wal", copy.display()), wal).unwrap();
+
+        let (url, pg) = database().await;
+        let env = [("DATABASE_PATH", copy.to_str().unwrap())];
+        if case == "intact" {
+            Server::start(&url, &env).await.stop().await;
+            assert_eq!(pets(&pg).await, 1);
+        } else {
+            let log = Server::spawn(&url, &env).refused().await;
+            assert!(log.contains(old["last_tick"].as_str().unwrap()), "{case}:\n{log}");
+            assert_eq!(pets(&pg).await, 0, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_new_egg_needs_an_explicitly_empty_legacy_path() {
+    let (url, pg) = database().await;
+    let log = Server::spawn(&url, &[("DATABASE_PATH", "")]).refused().await;
+    assert!(log.contains("no old database to import"), "{log}");
+    assert_eq!(pets(&pg).await, 0);
+    Server::start(&url, &[("DATABASE_PATH", ""), ("LEGACY_SQLITE_PATH", "")]).await;
+    assert_eq!(pets(&pg).await, 1);
+}
+
+/// A way to Postgres that can lose connections without closing them.
+struct Proxy {
+    url: String,
+    stall: tokio::sync::watch::Sender<()>,
+    /// Lost connections that the server has not closed yet.
+    lost: Arc<AtomicUsize>,
+}
+
+impl Proxy {
+    /// Connections are refused until `delay` has passed.
+    fn start(database_url: &str, delay: Duration) -> Proxy {
+        let (user, rest) = database_url.rsplit_once('@').unwrap();
+        let (postgres, name) = rest.split_once('/').unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let proxy = Proxy {
+            url: format!("{user}@127.0.0.1:{port}/{name}"),
+            stall: tokio::sync::watch::Sender::new(()),
+            lost: Arc::default(),
+        };
+        let (postgres, stall, lost) = (postgres.to_string(), proxy.stall.clone(), proxy.lost.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+            loop {
+                let (mut server, _) = listener.accept().await.unwrap();
+                let mut postgres = tokio::net::TcpStream::connect(&postgres).await.unwrap();
+                let (mut stalled, lost) = (stall.subscribe(), lost.clone());
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut server, &mut postgres) => return,
+                        _ = stalled.changed() => {}
+                    }
+                    lost.fetch_add(1, Ordering::SeqCst);
+                    let _ = tokio::io::copy(&mut server, &mut tokio::io::sink()).await;
+                    lost.fetch_sub(1, Ordering::SeqCst);
+                    // Postgres never hears about it.
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        proxy
+    }
+}
+
+#[tokio::test]
+async fn waits_for_postgres_at_startup() {
+    let (url, _pg) = database().await;
+    // Longer than the five seconds that sqlx itself keeps trying.
+    let server = Server::start(&Proxy::start(&url, Duration::from_secs(7)).url, &[]).await;
+    assert!(server.log().contains("can't reach Postgres yet"));
+}
+
+/// Sessions waiting for a lock.
+async fn waiting(pg: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")
+        .fetch_one(pg)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_ticker_survives_a_lost_connection() {
+    let (url, pg) = database().await;
+    Server::start(&url, &[]).await.stop().await;
+    let stuck = add_household(&pg, "a", &adult(Utc::now())).await;
+    let next = add_household(&pg, "b", &adult(Utc::now())).await;
+    let last_tick = async |household: i64| -> String {
+        let sql = "SELECT pet->>'last_tick' FROM pets WHERE household_id = $1";
+        sqlx::query_scalar(sql).bind(household).fetch_one(&pg).await.unwrap()
+    };
+    let before = (last_tick(stuck).await, last_tick(next).await);
+
+    // Lose the connection while the first tick waits for the pet. Postgres then gives it the lock.
+    let proxy = Proxy::start(&url, Duration::ZERO);
+    let mut hold = pg.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM pets WHERE household_id = $1 FOR UPDATE").bind(stuck).execute(&mut *hold).await.unwrap();
+    let server = Server::start(&proxy.url, &[("HAMMI_SPEED", "60")]).await;
+    while waiting(&pg).await < 1 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    proxy.stall.send(()).unwrap();
+    while proxy.lost.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    hold.commit().await.unwrap();
+
+    let recovered = async {
+        while last_tick(next).await == before.1 || last_tick(stuck).await == before.0 || proxy.lost.load(Ordering::SeqCst) > 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let recovered = tokio::time::timeout(Duration::from_secs(60), recovered).await;
+    assert!(recovered.is_ok(), "{} connections still lost:\n{}", proxy.lost.load(Ordering::SeqCst), server.log());
+    assert!(server.log().contains(&format!("tick timed out for household {stuck}")), "{}", server.log());
+}
+
+#[tokio::test]
+async fn control_characters_are_a_bad_request() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    add_household(&pg, "a", &adult(Utc::now())).await;
+    let token = server.login("a", "Emil").await;
+    for bad in ["a\0b", "a\nb"] {
+        assert_eq!(server.post("", "login", json!({ "passcode": bad, "name": "Emil" })).await.0, 400);
+        assert_eq!(server.post("", "login", json!({ "passcode": "a", "name": bad })).await.0, 400);
+        assert_eq!(server.post(&token, "rename", json!({ "name": bad })).await.0, 400);
     }
 }
 
@@ -486,15 +696,7 @@ async fn two_servers_push_once_and_a_broken_pet_stops_nobody_else() {
     let mut hold = pg.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM pets WHERE household_id = $1 FOR UPDATE").bind(household).execute(&mut *hold).await.unwrap();
     let servers = [Server::start(&url, &env).await, Server::start(&url, &env).await];
-    let waiting = async || -> i64 {
-        sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
-        )
-        .fetch_one(&pg)
-        .await
-        .unwrap()
-    };
-    while waiting().await < 2 {
+    while waiting(&pg).await < 2 {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     hold.commit().await.unwrap();

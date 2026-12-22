@@ -2,10 +2,12 @@
 //! Every problem with the old database is an error that leaves Postgres empty. A pet is never silently replaced.
 
 use std::collections::{BTreeSet, HashMap};
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
-use anyhow::{ensure, Context, Result};
-use chrono::{DateTime, NaiveDate, Utc};
+use anyhow::{bail, ensure, Context, Result};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use chrono_tz::Tz;
 use rusqlite::{Connection, OpenFlags, Row};
 use serde_json::Value;
@@ -19,6 +21,11 @@ use crate::{env_or, Clock};
 
 /// Advisory lock key, so two servers starting together don't both do the first setup.
 const SETUP_LOCK: i64 = 0x68616d6d69;
+
+/// The old server saved the pet every minute, so a pet that is older than this is not its latest state.
+const MAX_AGE: Duration = Duration::hours(1);
+/// How far ahead of ours the old server's clock may have been.
+const MAX_AHEAD: Duration = Duration::minutes(5);
 
 struct Session {
     token: String,
@@ -34,6 +41,9 @@ struct Gift {
 
 /// Everything in the old SQLite database.
 struct Legacy {
+    /// The pet's `last_tick`, exactly as stored.
+    last_tick: String,
+    wal_bytes: u64,
     pet: Value,
     notify: Value,
     events: Vec<Event>,
@@ -49,6 +59,12 @@ impl Legacy {
         let dir = tempfile::tempdir()?;
         let copy = dir.path().join("legacy.db");
         std::fs::copy(path, &copy).with_context(|| format!("copying {path}"))?;
+        // Bytes 18 and 19 of the header are 2 in WAL mode.
+        let mut header = Vec::new();
+        File::open(&copy)?.take(20).read_to_end(&mut header)?;
+        if header.ends_with(&[2, 2]) && !Path::new(&format!("{path}-wal")).try_exists()? {
+            bail!("{path}-wal is missing, and with it the latest changes; put it back next to {path}");
+        }
         for suffix in ["-wal", "-shm"] {
             let from = format!("{path}{suffix}");
             if Path::new(&from).try_exists()? {
@@ -56,6 +72,7 @@ impl Legacy {
             }
         }
 
+        let wal_bytes = std::fs::metadata(dir.path().join("legacy.db-wal")).map_or(0, |m| m.len());
         let db = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let integrity: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         ensure!(integrity == "ok", "integrity check failed");
@@ -63,11 +80,17 @@ impl Legacy {
         let (pet, notify): (String, String) = db
             .query_row("SELECT pet, notify FROM world WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
             .context("reading the pet")?;
-        serde_json::from_str::<Pet>(&pet).context("parsing the pet")?;
+        let last_tick_at = serde_json::from_str::<Pet>(&pet).context("parsing the pet")?.last_tick;
+        let pet: Value = serde_json::from_str(&pet)?;
+        let last_tick = pet["last_tick"].as_str().context("reading last_tick")?.to_string();
+        // Lost WAL frames look like a healthy but older database, so the pet's age is the only sign of them.
+        check_age(&last_tick, last_tick_at, Utc::now(), &env_or("LEGACY_ALLOW_STALE", ""))?;
         serde_json::from_str::<NotifyState>(&notify).context("parsing the notification state")?;
 
         Ok(Legacy {
-            pet: serde_json::from_str(&pet)?,
+            last_tick,
+            wal_bytes,
+            pet,
             notify: serde_json::from_str(&notify)?,
             events: rows(&db, "SELECT at, who, text FROM events ORDER BY id", |r| {
                 Ok(Event { at: r.get(0)?, who: r.get(1)?, text: r.get(2)? })
@@ -88,6 +111,21 @@ impl Legacy {
     }
 }
 
+/// Refuse a pet that isn't current. `allowed` is the exact `last_tick` to accept anyway, so that a leftover
+/// setting can't let another state of the pet through.
+fn check_age(last_tick: &str, at: DateTime<Utc>, now: DateTime<Utc>, allowed: &str) -> Result<()> {
+    if (-MAX_AHEAD..=MAX_AGE).contains(&(now - at)) {
+        return Ok(());
+    }
+    ensure!(
+        allowed == last_tick,
+        "the pet was last saved at {last_tick}, but it is {now} now, so this is not its latest state; \
+         to import it anyway, set LEGACY_ALLOW_STALE={last_tick}"
+    );
+    tracing::warn!("LEGACY_ALLOW_STALE accepts the pet from {last_tick}; remove the variable after this start");
+    Ok(())
+}
+
 fn rows<T>(db: &Connection, sql: &str, read: impl FnMut(&Row) -> rusqlite::Result<T>) -> Result<Vec<T>> {
     let mut stmt = db.prepare(sql)?;
     let rows = stmt.query_map([], read)?.collect::<Result<_, _>>();
@@ -105,11 +143,14 @@ pub async fn first_household(pool: &PgPool, clock: &Clock) -> Result<()> {
     let code = std::env::var("HAMMI_PASSCODE").context("HAMMI_PASSCODE must be set")?;
     let tz: Tz = env_or("HAMMI_TZ", "Europe/Copenhagen").parse().map_err(|e| anyhow::anyhow!("HAMMI_TZ: {e}"))?;
     let special_days = SpecialDay::parse_list(&env_or("HAMMI_CELEBRATE", ""));
-    let legacy_path = env_or("LEGACY_SQLITE_PATH", &env_or("DATABASE_PATH", ""));
-    let legacy = if legacy_path.is_empty() {
-        None
-    } else {
-        Some(Legacy::read(&legacy_path).with_context(|| format!("importing {legacy_path}"))?)
+    let import = |path: String| Legacy::read(&path).with_context(|| format!("importing {path}"));
+    let legacy = match (std::env::var("LEGACY_SQLITE_PATH"), env_or("DATABASE_PATH", "")) {
+        (Ok(path), _) if path.is_empty() => None,
+        (Ok(path), _) => Some(import(path)?),
+        (Err(_), path) if path.is_empty() => {
+            bail!("no old database to import: set DATABASE_PATH, or set LEGACY_SQLITE_PATH to an empty value for a new egg")
+        }
+        (Err(_), path) => Some(import(path)?),
     };
 
     let household: i64 =
@@ -229,8 +270,10 @@ pub async fn first_household(pool: &PgPool, clock: &Clock) -> Result<()> {
     let (members, events, sessions, gifts, treasures, push_subs) = imported;
     tracing::info!(
         "imported the pet from SQLite: {members} member(s), {events} event(s), {sessions} session(s), {gifts} gift(s), \
-         {treasures} treasure(s), {push_subs} push subscription(s), {} special day(s)",
-        special_days.len()
+         {treasures} treasure(s), {push_subs} push subscription(s), {} special day(s); last_tick {}, WAL {} bytes",
+        special_days.len(),
+        legacy.last_tick,
+        legacy.wal_bytes
     );
     Ok(())
 }
