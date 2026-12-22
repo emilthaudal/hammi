@@ -91,22 +91,67 @@ h2 {
   padding-top: 8px;
 }
 
-.gear {
+.corner {
   position: absolute;
   top: 0;
-  right: 0;
-  width: 44px;
   height: 44px;
   border: none;
   background: transparent;
   color: var(--muted);
-  padding: 10px;
   z-index: 2;
+}
+
+.gear {
+  right: 0;
+  width: 44px;
+  padding: 10px;
 }
 
 .gear svg {
   width: 100%;
   height: 100%;
+}
+
+/* An icon over a small label, like the ones around the screen. */
+.to-meadow {
+  left: 0;
+  min-width: 48px;
+  padding: 2px 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+}
+
+.to-meadow svg {
+  width: 22px;
+  height: 22px;
+  fill: currentColor;
+}
+
+.to-meadow span {
+  font-size: 0.6rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+/* The new egg, mentioned quietly. */
+.egg-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 12px;
+  border: none;
+  background: none;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.egg-line svg {
+  width: 21px;
+  height: 24px;
 }
 
 .below {
@@ -126,7 +171,7 @@ h2 {
 }
 
 .banner {
-  margin: 4px 0 0;
+  margin: 4px 52px 0;
   padding: 8px 16px;
   border-radius: 999px;
   background: var(--card);
@@ -492,6 +537,8 @@ h2 {
 
 .btn.wide {
   width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
   margin-top: 16px;
 }
 
@@ -797,6 +844,98 @@ h2 {
   .overlay {
     align-items: center;
   }
+}
+
+/* ---------- The Meadow ---------- */
+
+.meadow {
+  width: 100%;
+  max-width: 880px;
+}
+
+.meadow > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  margin-bottom: 12px;
+}
+
+.meadow h1 {
+  font-size: 1.4rem;
+  white-space: nowrap;
+}
+
+.meadow > header .link {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.meadow-lcd {
+  display: block;
+  width: auto;
+  height: 300px;
+  aspect-ratio: auto;
+  margin: 0 3px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+
+.meadow-lcd::-webkit-scrollbar {
+  display: none;
+}
+
+/* Clips the spare column of the canvas without becoming the box it sticks to. */
+.meadow-world {
+  overflow: clip;
+}
+
+.meadow-lcd canvas {
+  position: sticky;
+  left: 0;
+}
+
+.meadow > .caption,
+.residents .caption {
+  margin: 16px auto 0;
+  max-width: 340px;
+  line-height: 1.45;
+}
+
+.residents .caption {
+  width: 100%;
+  margin-top: 0;
+}
+
+.meadow-card {
+  max-width: 420px;
+  margin: 16px auto 0;
+}
+
+.meadow-card h3 {
+  margin: 0 0 4px;
+  font-size: 0.95rem;
+}
+
+.residents {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.residents .chip {
+  min-height: 44px;
+  overflow-wrap: anywhere;
+}
+
+.residents .chip[aria-pressed="true"] {
+  border-color: var(--accent);
 }
 
 /* ---------- Login ---------- */

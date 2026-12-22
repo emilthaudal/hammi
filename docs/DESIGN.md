@@ -1,6 +1,6 @@
 # Hammi design
 
-Hammi is a pet hamster inspired by the physical Tamagotchi, built as an installable web app (PWA). Each household has one Hammi: everyone who signs in with the household's code looks after the same pet, on any device.
+Hammi is a pet hamster inspired by the physical Tamagotchi, built as an installable web app (PWA). Each household looks after one pet at a time: everyone who signs in with the household's code shares it, on any device. Its former pets live in the Meadow.
 
 The game is gentle. Neglect only makes Hammi sad; it never dies, gets sick or runs away, and a sad Hammi cheers up as soon as someone cares for it again. Every adult form is a good outcome.
 
@@ -19,7 +19,7 @@ Deployed as one Railway service from the root `Dockerfile`, plus a Postgres data
 
 ### Data
 
-The schema is in `server/migrations` and is applied at startup. A **household** has a name, a `code`, a time zone and special days. **Members** are the names people signed in with; a name that differs only in capitals or surrounding spaces is the same member. ("Emil" and "emil" from the SQLite days are still two: the exact spelling wins.) **Sessions** store only the sha256 of the token. A household has one active **pet**: the simulation state is JSON, and its **events** (the diary) are trimmed to the newest 200. **Gifts** belong to a member, **treasures** and **push subscriptions** to the household. Every query is limited to the caller's household.
+The schema is in `server/migrations` and is applied at startup. A **household** has a name, a `code`, a time zone and special days. **Members** are the names people signed in with; a name that differs only in capitals or surrounding spaces is the same member. ("Emil" and "emil" from the SQLite days are still two: the exact spelling wins.) **Sessions** store only the sha256 of the token. A household has one active **pet**: the simulation state is JSON, and its **events** (the diary) are trimmed to the newest 200. Pets with `moved_to_meadow_at` set live in the Meadow (see New eggs and the Meadow); a partial unique index allows only one without it per household. **Gifts** belong to a member, **treasures** and **push subscriptions** to the household. Every query is limited to the caller's household.
 
 ### First start
 
@@ -85,9 +85,23 @@ Adult `form` is picked from what kind of care Hammi got (counters accumulated fr
 | `fluffy` | cleans | extra fluffy fur, little bow |
 | `snuggly` | pets | sleepy eyes, blush, holds a heart (also the tie-break) |
 
+## New eggs and the Meadow
+
+**The egg.** From 14 days after hatching, an adult pet's household is offered a new egg (`eggOffered`). It sits beside the pet on the LCD and as one quiet line below the device. There is no badge, no reminder and no expiry, and ignoring it changes nothing. It is hidden while the lights are off, and when a present and a cake need the room.
+
+The diary line ("A new egg turned up beside Hammi 🥚") and the push come from crossing 14 days within a tick step, not from anything stored, so a pet that was already older when this shipped gets the egg without either.
+
+**Accepting** takes a name (1–16 characters, nothing filled in) and a confirm step that names the pet that moves, because it moves for the whole household. One transaction, under the pet row's lock, sets `moved_to_meadow_at`, inserts the new pet and writes a diary line for both. The new egg counts as found, so it hatches after 5 minutes. `POST /api/egg` names the pet it is about: of two people accepting at once, the second gets a friendly 409 and sees the new egg.
+
+**The farewell.** Every phone that has the app open sees the old pet hop, walk off to the right as the Meadow slides in, and then the new egg. About 6 seconds, happy rather than sad. With reduced motion the pet stands still beside a heart instead.
+
+**The Meadow** opens from the flower in the top left corner. Pets there are frozen: never ticked, no needs, no notifications, always happy, and nothing changes or deletes them. Cuddles only add diary lines (merged as usual), and their diary is never trimmed. The scene is a wider LCD that scrolls sideways once it is crowded, with pets at three depths pottering about; from 21 to 7 by the device's clock they sleep in the grass. Tapping a pet, or its name below, shows its form, dates, age when it moved, favourite food if known, a Cuddle button and its diary.
+
+**What carries over:** the treasure box, and the daily gift, which stays one per member per day even with a new pet. Birthdays, special days, wishes and notifications follow the current pet.
+
 ## Actions
 
-All actions are `POST /api/action` with `{ "type": ..., ... }`. Each returns the new state plus a `reaction` the client animates.
+All actions are `POST /api/action` with `{ "type": ..., ... }`. `pet` is the id of the pet the action is meant for; if that one has moved to the Meadow the answer is 409 and the new egg is left alone. Without `pet` (older versions of the app) the action goes to the current pet. Each returns the new state plus a `reaction` the client animates.
 
 | `type` | Effect | Reactions | Allowed while asleep |
 |---|---|---|---|
@@ -159,8 +173,9 @@ The server checks once a minute and sends at most one push per 90 minutes. Each 
 | grew | stage change | "Hammi grew up a little! 🎉" |
 | wish | a wish starts | "Hammi is daydreaming about a sunflower seed 💭" (copy per wish) |
 | birthday / special day | see Surprises | |
+| new egg | the pet passes 14 days | "Hammi is 2 weeks old today! 🎂 There's a new egg too, whenever you like 🥚" (one push with the birthday) |
 
-Milestone pushes (hatched, grew, birthday, special day) are queued through quiet hours and ignore the 90-minute limit.
+Milestone pushes (hatched, grew, birthday, new egg, special day) are queued through quiet hours and ignore the 90-minute limit.
 
 ## API
 
@@ -172,10 +187,14 @@ POST   /api/login           { passcode, name } → { token, name }      `passcod
 GET    /api/household       → { name, code }
 POST   /api/household       { name } → { name, code }                  renames the household, 1–32 chars
 GET    /api/state           → PetView
-POST   /api/action          { type, won?, game?, food? } → { state: PetView, reaction }
+POST   /api/action          { type, pet?, won?, game?, food? } → { state: PetView, reaction }  409 if `pet` has moved to the Meadow
 POST   /api/gift            → { item, isNew, state: PetView }          409 if already claimed today
 GET    /api/treasures       → { items: { item, count, firstFoundBy, firstFoundAt }[] }  found items only
-POST   /api/rename          { name } → PetView                         1–16 chars
+POST   /api/rename          { name, pet? } → PetView                   1–16 chars; 409 as for action
+POST   /api/egg             { pet, name } → PetView                    `pet` moves to the Meadow; 409 if it already has, or no egg is offered
+GET    /api/meadow          → { pets: { id, name, form, hatchedAt, movedAt, favouriteFood }[] }  first one first
+GET    /api/meadow/{id}     → { events }                               the whole diary, newest first
+POST   /api/meadow/{id}/cuddle → { events }                            404 if this household has no such pet there
 GET    /api/push/key        → { publicKey }                            VAPID public key, base64url
 POST   /api/push/subscribe  PushSubscription JSON (endpoint, keys.p256dh, keys.auth) → 204
 POST   /api/push/unsubscribe { endpoint } → 204
@@ -184,6 +203,7 @@ GET    /api/health          → "ok"      503 when Postgres does not answer
 
 ```ts
 type PetView = {
+  id: number;                 // a new egg has a higher one
   name: string;
   stage: "egg" | "baby" | "kid" | "adult";
   form: "chonky" | "zoomy" | "fluffy" | "snuggly" | null;
@@ -203,6 +223,7 @@ type PetView = {
   celebration: { kind: "birthday" | "special"; text: string } | null;
   giftAvailable: boolean;     // for the requesting player
   favouriteFood: "seeds" | "carrot" | "corn" | "sunflower" | "strawberry" | "peanut" | null; // once discovered
+  eggOffered: boolean;        // a new egg is waiting
 };
 ```
 

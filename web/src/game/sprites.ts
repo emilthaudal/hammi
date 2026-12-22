@@ -360,6 +360,24 @@ export const WISH_ICONS: Record<"meal" | "snack" | "play" | "clean" | "pet", Bit
   pet: bitmap([".##.##.", "#######", "#######", ".#####.", "..###..", "...#..."]),
 };
 
+// --- The new egg and the Meadow.
+
+/** The next egg, waiting in a little nest. */
+export const NEST_EGG_ROWS = ["..###..", ".#ooo#.", "#oo+oo#", "#o+ooo#", "#ooo+o#", "+#ooo#+", "#+#+#+#", ".#####."];
+export const nestEgg = bitmap(NEST_EGG_ROWS);
+
+/** Grass and flowers, each swaying between two frames. */
+export const PLANTS = [
+  [bitmap(["#..#.", ".#.#.", ".##.#"]), bitmap([".#..#", ".#.#.", "#.##."])],
+  [bitmap(["+.+", ".+."]), bitmap([".+.+", "..+."])],
+  [bitmap([".#.", "#o#", ".#.", ".+.", ".++"]), bitmap(["..#.", ".#o#", "..#.", ".+..", ".++."])],
+  [bitmap(["#.#", "###", ".+.", "++."]), bitmap(["#.#", "###", ".+.", ".++"])],
+];
+export const butterfly = [bitmap(["##.##", "#+#+#", ".###.", ".#.#."]), bitmap([".#.#.", ".###.", ".###.", "..#.."])];
+export const bigCloud = bitmap(["....###.....", "..##ooo##...", ".#ooooooo##.", "#oooooooooo#", ".##########."]);
+export const sun = bitmap(["...#...", ".#...#.", "..###..", "#.###.#", "..###..", ".#...#.", "...#..."]);
+export const moon = bitmap([".###..", "..###.", "...###", "...###", "..###.", ".###.."]);
+
 // --- Need cues.
 
 /** Tiny badges for the top corner of the screen. */

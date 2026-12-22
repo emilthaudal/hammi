@@ -721,6 +721,195 @@ async fn two_servers_push_once_and_a_broken_pet_stops_nobody_else() {
     }
 }
 
+/// The pet that lives in production when the Meadow ships.
+fn live_pet() -> Value {
+    let mut pet = adult(Utc::now() - chrono::Duration::minutes(3));
+    pet["hatched_at"] = json!(Utc::now() - chrono::Duration::hours(24 * 71 + 1));
+    pet["form"] = json!("chonky");
+    pet["birthdays"] = json!(10);
+    pet
+}
+
+async fn active_pet(pg: &PgPool, household: i64) -> (i64, Value, Value) {
+    let sql = "SELECT id, pet, notify FROM pets WHERE household_id = $1 AND moved_to_meadow_at IS NULL";
+    sqlx::query_as(sql).bind(household).fetch_one(pg).await.unwrap()
+}
+
+#[tokio::test]
+async fn the_live_pet_is_offered_an_egg_quietly_and_moves_with_everything() {
+    let (url, pg) = database().await;
+    Server::start(&url, &[]).await.stop().await;
+    let household = add_household(&pg, "a", &live_pet()).await;
+    let today = Utc::now().with_timezone(&noon_tz().parse::<chrono_tz::Tz>().unwrap()).format("%m-%d").to_string();
+    let (month, day) = today.split_once('-').unwrap();
+    let special = json!([{ "month": month.parse::<u32>().unwrap(), "day": day.parse::<u32>().unwrap(), "text": "Hooray!" }]);
+    sqlx::query("UPDATE households SET special_days = $1 WHERE id = $2").bind(&special).bind(household).execute(&pg).await.unwrap();
+    let id = active_pet(&pg, household).await.0;
+    // A full diary, which adding a line to an active pet's would trim.
+    sqlx::query("INSERT INTO events (household_id, pet_id, at, who, text) SELECT $1, $2, now(), 'Emil', 'line ' || n FROM generate_series(1, 199) n")
+        .bind(household)
+        .bind(id)
+        .execute(&pg)
+        .await
+        .unwrap();
+
+    // The first ticks and a visit after the update: no push, no diary line.
+    let server = Server::start(&url, &[]).await;
+    let token = server.login("a", "Emil").await;
+    let state = server.get(&token, "state").await;
+    assert_eq!((&state["id"], &state["eggOffered"], &state["name"]), (&json!(id), &json!(true), &json!("Nibbles")));
+    let lines = async |pet: i64| -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE pet_id = $1").bind(pet).fetch_one(&pg).await.unwrap()
+    };
+    let (_, before, notify) = active_pet(&pg, household).await;
+    assert_eq!((lines(id).await, &notify["pending"], &notify["last_sent"]), (199, &json!([]), &Value::Null));
+    assert_eq!(server.post(&token, "gift", json!({})).await.0, 200);
+    let treasures = server.get(&token, "treasures").await;
+
+    for bad in ["", "   ", "seventeen letters"] {
+        assert_eq!(server.post(&token, "egg", json!({ "pet": id, "name": bad })).await.0, 400);
+    }
+    assert_eq!(server.post(&token, "egg", json!({ "pet": id })).await.0, 422);
+    let (status, egg) = server.post(&token, "egg", json!({ "pet": id, "name": " Pip " })).await;
+    assert_eq!(status, 200);
+    assert_eq!((&egg["name"], &egg["stage"], &egg["eggOffered"]), (&json!("Pip"), &json!("egg"), &json!(false)));
+    let hatches: DateTime<Utc> = egg["hatchesAt"].as_str().unwrap().parse().unwrap();
+    assert_eq!((hatches - time(egg["serverTime"].as_str().unwrap())).num_minutes(), 5);
+    assert_eq!(egg["events"][0]["text"], "Emil found a little egg and named it Pip 🥚");
+
+    // The old pet is as it was, and stays that way.
+    let stored = async || -> (Value, Value) {
+        sqlx::query_as("SELECT pet, notify FROM pets WHERE id = $1").bind(id).fetch_one(&pg).await.unwrap()
+    };
+    let frozen = stored().await;
+    for key in ["name", "form", "hatched_at", "care", "birthdays", "favourite_food", "created_at"] {
+        assert_eq!(frozen.0[key], before[key], "{key}");
+    }
+    let pets = server.get(&token, "meadow").await["pets"].clone();
+    let [pet] = pets.as_array().unwrap().as_slice() else { panic!("{pets}") };
+    assert_eq!((&pet["id"], &pet["name"], &pet["form"]), (&json!(id), &json!("Nibbles"), &json!("chonky")));
+    assert_eq!((&pet["favouriteFood"], &pet["hatchedAt"]), (&json!("strawberry"), &before["hatched_at"]));
+    let kept = lines(id).await;
+    for _ in 0..2 {
+        assert_eq!(server.post(&token, &format!("meadow/{id}/cuddle"), json!({})).await.0, 200);
+    }
+    let diary = server.get(&token, &format!("meadow/{id}")).await["events"].clone();
+    assert_eq!(diary.as_array().unwrap().len() as i64, kept + 1, "cuddles are merged and nothing is trimmed");
+    assert_eq!(diary[0]["text"], "Emil cuddled Nibbles (×2)");
+    assert_eq!(diary[1]["text"], "Emil walked Nibbles to the Meadow 🌼");
+    assert_eq!(server.get(&token, "treasures").await, treasures);
+
+    // Once hatched, the new pet has no second gift today and doesn't announce the special day again.
+    sqlx::query(
+        "UPDATE pets SET pet = pet || jsonb_build_object('egg_found_at', now() - interval '6 minutes', 'last_tick', now() - interval '1 minute')
+         WHERE household_id = $1 AND moved_to_meadow_at IS NULL",
+    )
+    .bind(household)
+    .execute(&pg)
+    .await
+    .unwrap();
+    let state = server.get(&token, "state").await;
+    assert_eq!((&state["stage"], &state["giftAvailable"]), (&json!("baby"), &json!(false)));
+    assert_eq!(state["celebration"]["text"], "Hooray!");
+    let texts: Vec<&str> = state["events"].as_array().unwrap().iter().map(|e| e["text"].as_str().unwrap()).collect();
+    assert_eq!(texts, ["Pip hatched!", "Emil found a little egg and named it Pip 🥚"]);
+    assert_eq!(stored().await, frozen);
+}
+
+#[tokio::test]
+async fn an_egg_turns_up_when_a_pet_passes_two_weeks() {
+    let (url, pg) = database().await;
+    Server::start(&url, &[]).await.stop().await;
+    let mut pet = adult(Utc::now() - chrono::Duration::minutes(5));
+    pet["hatched_at"] = json!(Utc::now() - chrono::Duration::days(14) - chrono::Duration::minutes(2));
+    pet["birthdays"] = json!(1);
+    add_household(&pg, "a", &pet).await;
+    let server = Server::start(&url, &[]).await;
+    let token = server.login("a", "Emil").await;
+    let events = async || -> Vec<String> {
+        sqlx::query_scalar("SELECT text FROM events WHERE pet_id = (SELECT max(id) FROM pets) ORDER BY id").fetch_all(&pg).await.unwrap()
+    };
+    assert_eq!(server.get(&token, "state").await["eggOffered"], true);
+    assert_eq!(events().await, ["Nibbles is 2 weeks old today! 🎂", "A new egg turned up beside Nibbles 🥚"]);
+}
+
+#[tokio::test]
+async fn accepting_twice_at_once_gives_one_egg() {
+    let (url, pg) = database().await;
+    let servers = [Server::start(&url, &[]).await, Server::start(&url, &[]).await];
+    let household = add_household(&pg, "a", &live_pet()).await;
+    let tokens = [servers[0].login("a", "Emil").await, servers[1].login("a", "Maja").await];
+    let id = active_pet(&pg, household).await.0;
+
+    // Everything below waits for the pet's lock at the same time.
+    let mut hold = pg.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM pets WHERE id = $1 FOR UPDATE").bind(id).execute(&mut *hold).await.unwrap();
+    let mut requests = tokio::task::JoinSet::new();
+    for i in 0..8 {
+        let (path, body) = match i / 2 {
+            0 => ("egg", json!({ "pet": id, "name": format!("Pip {i}") })),
+            1 => ("action", json!({ "type": "meal", "pet": id })),
+            2 => ("rename", json!({ "name": "Late", "pet": id })),
+            // An old version of the app doesn't say which pet it means.
+            _ => ("action", json!({ "type": "snack" })),
+        };
+        let req = reqwest::Client::new().post(format!("{}/api/{path}", servers[i % 2].base)).bearer_auth(&tokens[i % 2]).json(&body);
+        requests.spawn(async move {
+            let res = req.send().await.unwrap();
+            (i, res.status().as_u16(), res.text().await.unwrap())
+        });
+    }
+    while waiting(&pg).await < 8 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    hold.commit().await.unwrap();
+    let results = requests.join_all().await;
+
+    let mut accepted: Vec<u16> = results.iter().filter(|(i, ..)| *i < 2).map(|r| r.1).collect();
+    accepted.sort();
+    assert_eq!(accepted, [200, 409], "{results:?}");
+    for (i, status, text) in &results {
+        assert!(*status == 200 || (*status == 409 && *i < 6 && text.contains("Say hello to Pip")), "{i}: {status} {text}");
+    }
+    let pets: Vec<(i64, bool, Value)> =
+        sqlx::query_as("SELECT id, moved_to_meadow_at IS NULL, pet FROM pets WHERE household_id = $1 ORDER BY id")
+            .bind(household)
+            .fetch_all(&pg)
+            .await
+            .unwrap();
+    let [(_, false, _), (egg, true, pip)] = pets.as_slice() else { panic!("{pets:?}") };
+    assert!(pip["name"].as_str().unwrap().starts_with("Pip"));
+
+    // Late actions for the old pet never reach the new one, not even as an egg; old apps still work.
+    for (path, body) in [("action", json!({ "type": "pet", "pet": id })), ("rename", json!({ "name": "Late", "pet": id })), ("egg", json!({ "name": "Late", "pet": id }))] {
+        assert_eq!(servers[0].post(&tokens[0], path, body).await.0, 409);
+    }
+    assert_eq!(servers[0].post(&tokens[0], "egg", json!({ "name": "Early", "pet": egg })).await.0, 409, "not two weeks old");
+    for body in [json!({ "type": "pet" }), json!({ "type": "pet", "pet": egg })] {
+        assert_eq!(servers[0].post(&tokens[0], "action", body).await.1["reaction"], "love");
+    }
+    assert_eq!(active_pet(&pg, household).await.1["name"], pip["name"]);
+}
+
+#[tokio::test]
+async fn a_meadow_belongs_to_one_household() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let (a, b) = (add_household(&pg, "a", &live_pet()).await, add_household(&pg, "b", &live_pet()).await);
+    let (ada, bo) = (server.login("a", "Ada").await, server.login("b", "Bo").await);
+    let (id, other) = (active_pet(&pg, a).await.0, active_pet(&pg, b).await.0);
+    assert_eq!(server.post(&bo, "egg", json!({ "pet": id, "name": "Mine" })).await.0, 409);
+    assert_eq!(server.post(&ada, &format!("meadow/{id}/cuddle"), json!({})).await.0, 404, "not in the Meadow yet");
+    assert_eq!(server.post(&ada, "egg", json!({ "pet": id, "name": "Pip" })).await.0, 200);
+
+    assert_eq!(server.get(&bo, "meadow").await, json!({ "pets": [] }));
+    assert_eq!(server.get(&bo, &format!("meadow/{id}")).await, json!({ "events": [] }));
+    assert_eq!(server.post(&bo, &format!("meadow/{id}/cuddle"), json!({})).await.0, 404);
+    assert_eq!(server.post("nonsense", &format!("meadow/{id}/cuddle"), json!({})).await.0, 401);
+    assert_eq!(server.get(&ada, &format!("meadow/{id}")).await["events"].as_array().unwrap().len(), 1);
+    assert_eq!(active_pet(&pg, b).await.0, other);
+}
+
 #[tokio::test]
 async fn health_needs_postgres() {
     let (url, pg) = database().await;

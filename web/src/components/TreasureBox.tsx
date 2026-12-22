@@ -4,9 +4,9 @@ import { TREASURES } from "../game/treasures";
 import type { FoundTreasure, TreasureId } from "../types";
 import { PixelArt } from "./Icons";
 
-type Props = { token: string; onClose: () => void; onUnauthorized: () => void };
+type Props = { token: string; petName: string; onClose: () => void; onUnauthorized: () => void };
 
-export function TreasureBox({ token, onClose, onUnauthorized }: Props) {
+export function TreasureBox({ token, petName, onClose, onUnauthorized }: Props) {
   const [found, setFound] = useState<Map<TreasureId, FoundTreasure> | null>(null);
   const [error, setError] = useState(false);
 
@@ -30,7 +30,7 @@ export function TreasureBox({ token, onClose, onUnauthorized }: Props) {
       {found && (
         <>
           <p className="muted small">
-            {found.size} of {TREASURES.length} found. Hammi brings everyone a little gift each day.
+            {found.size} of {TREASURES.length} found. {petName} brings everyone a little gift each day.
           </p>
           <ul className="treasure-grid">
             {TREASURES.map((t) => {

@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use axum::{
-    extract::{FromRequestParts, State},
+    extract::{FromRequestParts, Path, State},
     http::{request::Parts, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -26,6 +26,10 @@ pub fn router(state: Shared) -> Router {
         .route("/api/rename", post(rename))
         .route("/api/gift", post(gift))
         .route("/api/treasures", get(treasures))
+        .route("/api/egg", post(accept_egg))
+        .route("/api/meadow", get(meadow))
+        .route("/api/meadow/{id}", get(meadow_diary))
+        .route("/api/meadow/{id}/cuddle", post(meadow_cuddle))
         .route("/api/push/key", get(push_key))
         .route("/api/push/subscribe", post(subscribe))
         .route("/api/push/unsubscribe", post(unsubscribe))
@@ -49,6 +53,10 @@ impl From<anyhow::Error> for ApiError {
 
 fn bad_request(msg: &str) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, msg.into())
+}
+
+fn conflict(msg: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::CONFLICT, msg.into())
 }
 
 type ApiResult<T> = Result<T, ApiError>;
@@ -79,6 +87,7 @@ impl FromRequestParts<Shared> for Member {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PetView {
+    id: i64,
     name: String,
     stage: Stage,
     form: Option<Form>,
@@ -99,6 +108,8 @@ pub struct PetView {
     celebration: Option<Celebration>,
     gift_available: bool,
     favourite_food: Option<Food>,
+    /// A new egg is waiting, whenever the household wants it.
+    egg_offered: bool,
 }
 
 #[derive(Serialize)]
@@ -112,6 +123,8 @@ async fn view(w: &mut World, member_id: i64) -> ApiResult<PetView> {
     let events = w.recent_events().await?;
     let (p, now) = (&w.pet, w.now);
     Ok(PetView {
+        id: w.pet_id,
+        egg_offered: p.offers_egg(now),
         wish: p.wish.map(|w| w.kind),
         favourite_food: p.favourite_food.filter(|_| p.favourite_known),
         celebration: p.celebration(now, w.tz, &w.special_days).map(|(kind, text)| Celebration { kind, text }),
@@ -236,6 +249,16 @@ struct ActionReq {
     #[serde(default)]
     game: Game,
     food: Option<Food>,
+    /// The pet it is meant for. Older versions of the app don't say.
+    pet: Option<i64>,
+}
+
+/// Refuse something meant for a pet that has moved to the Meadow since.
+fn check_pet(w: &World, meant: Option<i64>) -> ApiResult<()> {
+    if meant.is_some_and(|id| id != w.pet_id) {
+        return Err(conflict(format!("Someone just started a new egg! Say hello to {}.", w.pet.name)));
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -256,6 +279,7 @@ async fn action(State(s): State<Shared>, who: Member, Json(req): Json<ActionReq>
         }
     }
     let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
+    check_pet(&w, req.pet)?;
     if matches!(req.kind, ActionKind::Meal | ActionKind::Snack) {
         w.pet.ensure_favourite(rand::random::<f64>());
     }
@@ -283,12 +307,12 @@ struct GiftRes {
 async fn gift(State(s): State<Shared>, who: Member) -> ApiResult<Json<GiftRes>> {
     let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
     if w.pet.stage == Stage::Egg {
-        return Err(ApiError(StatusCode::CONFLICT, "Hammi hasn't hatched yet".into()));
+        return Err(conflict(format!("{} hasn't hatched yet", w.pet.name)));
     }
     let found: Vec<String> = db::treasures(&mut *w.tx, who.household_id).await?.into_iter().map(|t| t.item).collect();
     let item = gifts::pick(&found, &mut || rand::random::<f64>());
     let Some(is_new) = w.claim_gift(who.id, item).await? else {
-        return Err(ApiError(StatusCode::CONFLICT, "already opened today's gift".into()));
+        return Err(conflict("already opened today's gift"));
     };
     let text = format!("{} found {} for {}", w.pet.name, gifts::pretty_name(item), who.name);
     w.add_event(w.now, &who.name, &text).await?;
@@ -307,13 +331,88 @@ async fn treasures(State(s): State<Shared>, who: Member) -> ApiResult<Json<Treas
 }
 
 #[derive(Deserialize)]
+struct EggReq {
+    /// The pet that moves to the Meadow.
+    pet: i64,
+    /// The new pet's name.
+    name: String,
+}
+
+/// Accept the new egg: the pet moves to the Meadow and the egg takes its place.
+async fn accept_egg(State(s): State<Shared>, who: Member, Json(req): Json<EggReq>) -> ApiResult<Json<PetView>> {
+    let name = clean_name(&req.name, PET_NAME_MAX)?;
+    let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
+    check_pet(&w, Some(req.pet))?;
+    if !w.pet.offers_egg(w.now) {
+        return Err(conflict("There's no new egg yet."));
+    }
+    w.move_to_meadow(&who.name, name).await?;
+    let state = view(&mut w, who.id).await?;
+    w.commit().await?;
+    Ok(Json(state))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MeadowPet {
+    id: i64,
+    name: String,
+    form: Option<Form>,
+    hatched_at: Option<DateTime<Utc>>,
+    moved_at: DateTime<Utc>,
+    favourite_food: Option<Food>,
+}
+
+#[derive(Serialize)]
+struct MeadowRes {
+    pets: Vec<MeadowPet>,
+}
+
+async fn meadow(State(s): State<Shared>, who: Member) -> ApiResult<Json<MeadowRes>> {
+    let pets = db::meadow(&s.pool, who.household_id).await?.into_iter().map(|(id, sqlx::types::Json(p), moved_at)| MeadowPet {
+        id,
+        name: p.name,
+        form: p.form,
+        hatched_at: p.hatched_at,
+        moved_at,
+        favourite_food: p.favourite_food.filter(|_| p.favourite_known),
+    });
+    Ok(Json(MeadowRes { pets: pets.collect() }))
+}
+
+#[derive(Serialize)]
+struct Diary {
+    events: Vec<Event>,
+}
+
+async fn meadow_diary(State(s): State<Shared>, who: Member, Path(id): Path<i64>) -> ApiResult<Json<Diary>> {
+    Ok(Json(Diary { events: db::meadow_diary(&s.pool, who.household_id, id).await? }))
+}
+
+async fn meadow_cuddle(State(s): State<Shared>, who: Member, Path(id): Path<i64>) -> ApiResult<Json<Diary>> {
+    let events = db::meadow_cuddle(&s.pool, &s.clock, &who, id).await?;
+    let events = events.ok_or(ApiError(StatusCode::NOT_FOUND, "nobody like that in your Meadow".into()))?;
+    Ok(Json(Diary { events }))
+}
+
+#[derive(Deserialize)]
 struct RenameReq {
     name: String,
 }
 
-async fn rename(State(s): State<Shared>, who: Member, Json(req): Json<RenameReq>) -> ApiResult<Json<PetView>> {
-    let name = clean_name(&req.name, 16)?;
+#[derive(Deserialize)]
+struct RenamePetReq {
+    name: String,
+    /// As in `ActionReq`.
+    pet: Option<i64>,
+}
+
+const PET_NAME_MAX: usize = 16;
+
+async fn rename(State(s): State<Shared>, who: Member, Json(req): Json<RenamePetReq>) -> ApiResult<Json<PetView>> {
+    let name = clean_name(&req.name, PET_NAME_MAX)?;
     let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
+    check_pet(&w, req.pet)?;
     let old = std::mem::replace(&mut w.pet.name, name.clone());
     w.add_event(w.now, &who.name, &format!("{} renamed {old} to {name}", who.name)).await?;
     let state = view(&mut w, who.id).await?;

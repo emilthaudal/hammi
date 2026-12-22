@@ -17,6 +17,8 @@ export type Expr =
   | "sleep"
   | "yawn";
 
+export const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
 export const GROUND = 31; // sprites stand with their last row on y = 30
 export const HOP = [0, -1, -2, -3, -3, -2, -1, 0];
 
@@ -27,7 +29,7 @@ export function bodyFor(p: PetView): S.Body {
 }
 
 /** Celebration hat first, then seasonal hats from the device's local date. */
-export function hatFor(p: PetView, now = new Date()): S.HatKind | null {
+export function hatFor(p: Pick<PetView, "celebration">, now = new Date()): S.HatKind | null {
   if (p.celebration) return "party";
   const m = now.getMonth() + 1;
   const d = now.getDate();

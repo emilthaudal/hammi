@@ -145,11 +145,10 @@ pub async fn insert_household(
 
 const INSERT_PET: &str = "INSERT INTO pets (household_id, pet, notify, created_at) VALUES ($1, $2, $3, $4) RETURNING id";
 
-/// A new egg, which starts hatching at the household's first login.
-pub async fn lay_egg(db: &mut PgConnection, household: i64, now: DateTime<Utc>) -> Result<()> {
-    let egg = Pet::new(now);
-    sqlx::query(INSERT_PET).bind(household).bind(Json(&egg)).bind(Json(NotifyState::default())).bind(egg.created_at).execute(db).await?;
-    Ok(())
+/// Give the household a new egg and return its id.
+pub async fn lay_egg(db: &mut PgConnection, household: i64, egg: &Pet) -> Result<i64> {
+    let insert = sqlx::query_scalar(INSERT_PET).bind(household).bind(Json(egg)).bind(Json(NotifyState::default()));
+    Ok(insert.bind(egg.created_at).fetch_one(db).await?)
 }
 
 /// Make sure there is a household. Does nothing once there is one.
@@ -176,7 +175,7 @@ pub async fn first_household(pool: &PgPool, clock: &Clock) -> Result<()> {
     let household = insert_household(&mut tx, "Home", &code, tz, &special_days).await?;
 
     let Some(legacy) = legacy else {
-        lay_egg(&mut tx, household, clock.now()).await?;
+        lay_egg(&mut tx, household, &Pet::new(clock.now())).await?;
         tx.commit().await?;
         tracing::info!("no pet yet, laid a new egg; {} special day(s)", special_days.len());
         return Ok(());

@@ -1,19 +1,19 @@
 import { GAMES } from "../game/games/common";
 import { PixelIcon, type IconId } from "./Icons";
 
-const ICON_HELP: [IconId, string, string][] = [
-  ["meal", "Meal", "Pick a proper meal when Hammi's tummy rumbles."],
-  ["snack", "Snack", "A little treat for fun. Hammi has a secret favourite!"],
+const iconHelp = (petName: string): [IconId, string, string][] => [
+  ["meal", "Meal", `Pick a proper meal when ${petName}'s tummy rumbles.`],
+  ["snack", "Snack", `A little treat for fun. ${petName} has a secret favourite!`],
   ["play", "Play", "Choose one of three mini-games."],
   ["clean", "Clean", "Tidy away the little droppings."],
-  ["lights", "Lights", "Turn the lights off so a sleeping Hammi rests even better."],
-  ["pet", "Cuddle", "Give Hammi a cuddle."],
-  ["stats", "Stats", "See food, fun and rest as hearts, plus Hammi's age."],
-  ["log", "Diary", "What everyone did with Hammi, and the treasure box."],
+  ["lights", "Lights", `Turn the lights off so a sleeping ${petName} rests even better.`],
+  ["pet", "Cuddle", `Give ${petName} a cuddle.`],
+  ["stats", "Stats", `See food, fun and rest as hearts, plus ${petName}'s age.`],
+  ["log", "Diary", `What everyone did with ${petName}, and the treasure box.`],
 ];
 
 /** A short, friendly guide, folded into small sections so it reads well on a phone. */
-export function HowToPlay() {
+export function HowToPlay({ petName }: { petName: string }) {
   return (
     <div className="field how-to">
       <label>How to play</label>
@@ -25,9 +25,9 @@ export function HowToPlay() {
           Or use the buttons like the real toy: <strong>A</strong> moves the highlight, <strong>B</strong> chooses,{" "}
           <strong>C</strong> goes back or cancels.
         </p>
-        <p>Tap the screen itself to give Hammi a cuddle.</p>
+        <p>Tap the screen itself to give {petName} a cuddle.</p>
         <p>
-          If Hammi is asleep, a tap wakes it up for a sleepy snack or a game. Leave it be and it dozes off again: after
+          If {petName} is asleep, a tap wakes it up for a sleepy snack or a game. Leave it be and it dozes off again: after
           10 minutes, or 5 with the lights off.
         </p>
       </details>
@@ -35,7 +35,7 @@ export function HowToPlay() {
       <details>
         <summary>The icons</summary>
         <ul className="icon-help">
-          {ICON_HELP.map(([id, label, text]) => (
+          {iconHelp(petName).map(([id, label, text]) => (
             <li key={id}>
               <PixelIcon id={id} />
               <span>
@@ -47,25 +47,38 @@ export function HowToPlay() {
       </details>
 
       <details>
-        <summary>Little signs from Hammi</summary>
+        <summary>Little signs from {petName}</summary>
         <p>
-          Tiny badges in the corner of the screen blink when Hammi is <strong>hungry</strong> (a bowl),{" "}
+          Tiny badges in the corner of the screen blink when {petName} is <strong>hungry</strong> (a bowl),{" "}
           <strong>bored</strong> (a wheel) or <strong>tired</strong> (a low battery).
         </p>
         <p>A pink dot on Meal, Play or Clean shows what would help most. Droppings mean it's time to clean.</p>
-        <p>Nothing bad happens if you're busy. Hammi just gets a bit sad until you're back.</p>
+        <p>Nothing bad happens if you're busy. {petName} just gets a bit sad until you're back.</p>
       </details>
 
       <details>
         <summary>Wishes and gifts</summary>
         <p>
-          Sometimes Hammi daydreams about something in a <strong>thought bubble</strong>, and its icon glows. Grant the
-          wish for an extra happy Hammi.
+          Sometimes {petName} daydreams about something in a <strong>thought bubble</strong>, and its icon glows. Grant the
+          wish for an extra happy {petName}.
         </p>
         <p>
-          Every day Hammi finds a <strong>little gift</strong> for each of you. Tap the present on the screen to open
+          Every day {petName} finds a <strong>little gift</strong> for each of you. Tap the present on the screen to open
           it, and collect them all in the treasure box.
         </p>
+      </details>
+
+      <details>
+        <summary>New eggs and the Meadow</summary>
+        <p>
+          Two weeks after {petName} hatched, a <strong>new egg</strong> turns up. It waits as long as you like, and you never
+          have to take it.
+        </p>
+        <p>
+          If you do want to raise it, tap the egg. {petName} then moves to <strong>the Meadow</strong> and is happy there
+          forever: never hungry, never sad. Your treasure box stays with you.
+        </p>
+        <p>Tap the flower in the top corner to visit the Meadow, give out cuddles and read old diaries.</p>
       </details>
 
       <details>
@@ -73,11 +86,11 @@ export function HowToPlay() {
         <ul className="game-help">
           {GAMES.map((g) => (
             <li key={g.id}>
-              <strong>{g.title}.</strong> {g.howTo}
+              <strong>{g.title}.</strong> {g.howTo(petName)}
             </li>
           ))}
         </ul>
-        <p>Each game scores up to five hearts, and every game cheers Hammi up.</p>
+        <p>Each game scores up to five hearts, and every game cheers {petName} up.</p>
       </details>
     </div>
   );

@@ -2,7 +2,7 @@ import type { Scene } from "../game/scene";
 import { PixelIcon, type IconId } from "./Icons";
 import { Lcd } from "./Lcd";
 
-export const ICONS: { id: IconId; label: string }[] = [
+export const ICONS: { id: Exclude<IconId, "meadow">; label: string }[] = [
   { id: "meal", label: "Meal" },
   { id: "snack", label: "Snack" },
   { id: "play", label: "Play" },
@@ -17,9 +17,10 @@ export type ButtonId = "A" | "B" | "C";
 
 type Props = {
   scene: Scene;
+  petName: string;
   selected: number;
   disabled: boolean[];
-  /** Index of the icon Hammi is wishing for, gently highlighted. */
+  /** Index of the icon the pet is wishing for, gently highlighted. */
   wished: number;
   /** Short reasons per icon index for a need dot, e.g. "Hammi is hungry". */
   needs: (string | null)[];
@@ -29,11 +30,11 @@ type Props = {
   onLcdTouch: (fx: number, fy: number, down: boolean) => void;
 };
 
-export function Device({ scene, selected, disabled, wished, needs, onIcon, onButton, onLcdTouch }: Props) {
+export function Device({ scene, petName, selected, disabled, wished, needs, onIcon, onButton, onLcdTouch }: Props) {
   const iconButton = (i: number) => {
     const icon = ICONS[i];
     const classes = ["icon", selected === i && "selected", disabled[i] && "disabled", wished === i && "wished"];
-    const notes = [wished === i && "Hammi is wishing for this", needs[i]].filter(Boolean);
+    const notes = [wished === i && `${petName} is wishing for this`, needs[i]].filter(Boolean);
     return (
       <button
         key={icon.id}
@@ -56,7 +57,7 @@ export function Device({ scene, selected, disabled, wished, needs, onIcon, onBut
       <div className="device-brand">Hammi</div>
       <div className="bezel">
         <div className="icon-row">{[0, 1, 2, 3].map(iconButton)}</div>
-        <Lcd scene={scene} onTouch={onLcdTouch} />
+        <Lcd scene={scene} petName={petName} onTouch={onLcdTouch} />
         <div className="icon-row">{[4, 5, 6, 7].map(iconButton)}</div>
       </div>
       <div className="buttons">

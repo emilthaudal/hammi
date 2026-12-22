@@ -7,6 +7,7 @@ export type PetEvent = { at: string; who: string; text: string };
 export type Household = { name: string; code: string };
 
 export type PetView = {
+  id: number;
   name: string;
   stage: Stage;
   form: Form | null;
@@ -26,6 +27,18 @@ export type PetView = {
   wish: Wish | null;
   celebration: Celebration | null;
   giftAvailable: boolean;
+  favouriteFood: FoodId | null;
+  /** A new egg is waiting, whenever the household wants it. */
+  eggOffered: boolean;
+};
+
+/** A former pet, living in the Meadow for good. */
+export type MeadowPet = {
+  id: number;
+  name: string;
+  form: Form | null;
+  hatchedAt: string;
+  movedAt: string;
   favouriteFood: FoodId | null;
 };
 

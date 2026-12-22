@@ -6,7 +6,7 @@ import { GAMES, type MiniGame } from "./games/common";
 import { LeftRight } from "./games/leftright";
 import { SeedCatch } from "./games/catch";
 import { WheelRun } from "./games/jump";
-import { bodyFor, bodySize, drawHammi, floatHearts, GROUND, hatFor, HOP, sparkles, type Expr } from "./hammi";
+import { bodyFor, bodySize, drawHammi, floatHearts, GROUND, hatFor, HOP, reducedMotion, sparkles, type Expr } from "./hammi";
 import * as S from "./sprites";
 import { TREASURE_BITMAPS } from "./treasures";
 import { needsOf, type Needs } from "../needs";
@@ -67,8 +67,12 @@ const POOPS: [number, number][] = [
   [42, 20],
   [36, 20],
 ];
-const PRESENT_X = 1;
 const PRESENT_Y = GROUND - S.presentLid.h - S.presentBox.h;
+
+// The walk to the Meadow: a last happy hop, off to the right, and then the new egg.
+const FAREWELL_HOP_MS = 1300;
+const FAREWELL_WALK_MS = 4200;
+const FAREWELL_MS = 6000;
 
 const NEW_GAME: Record<GameId, () => MiniGame> = {
   leftright: () => new LeftRight(),
@@ -86,6 +90,8 @@ export class Scene {
   onHint?: (game: GameId | null) => void;
 
   private reaction: ActiveReaction | null = null;
+  /** The pet that is walking off to the Meadow; `start` is set by the first frame that shows it. */
+  private leaving: { pet: PetView; start: number | null } | null = null;
   private game: MiniGame | null = null;
   private gameStart = 0;
   private hint: GameId | null = null;
@@ -113,6 +119,11 @@ export class Scene {
   setPet(p: PetView) {
     const prev = this.pet;
     this.pet = p;
+    if (prev && p.id > prev.id) {
+      this.leaving = { pet: prev, start: null };
+      this.reaction = null;
+      return this.setMode("idle");
+    }
     if (prev && prev.stage !== p.stage) this.react(prev.stage === "egg" ? "hatch" : "grow");
   }
 
@@ -252,9 +263,25 @@ export class Scene {
   hitsPresent(fx: number, fy: number): boolean {
     const p = this.pet;
     if (!p?.giftAvailable || this.mode !== "idle" || p.stage === "egg" || p.lightsOff) return false;
-    const x = fx * W;
+    const x = fx * W - this.presentX(p, null);
     const y = fy * H;
-    return x <= PRESENT_X + S.presentBox.w + 3 && y >= PRESENT_Y - 4;
+    return x >= -1 && x <= S.presentBox.w + 3 && y >= PRESENT_Y - 4;
+  }
+
+  /** Whether a tap at this screen position lands on the new egg. */
+  hitsEgg(fx: number, fy: number): boolean {
+    const p = this.pet;
+    if (!p || this.mode !== "idle" || !this.showsEgg(p, this.reaction)) return false;
+    return fx * W <= S.nestEgg.w + 2 && fy * H >= GROUND - S.nestEgg.h - 4;
+  }
+
+  /** The new egg sits in the corner, except when the present and the cake need all the room. */
+  private showsEgg(p: PetView, r: ActiveReaction | null): boolean {
+    return p.eggOffered && !p.lightsOff && !(p.celebration && (p.giftAvailable || r?.kind === "gift"));
+  }
+
+  private presentX(p: PetView, r: ActiveReaction | null): number {
+    return this.showsEgg(p, r) ? S.nestEgg.w + 2 : 1;
   }
 
   render(f: Frame, t: number) {
@@ -281,6 +308,12 @@ export class Scene {
       return;
     }
 
+    if (this.leaving) {
+      const e = t - (this.leaving.start ??= t);
+      if (e < FAREWELL_MS) return this.drawFarewell(f, this.leaving.pet, p, t, e);
+      this.leaving = null;
+    }
+
     let r = this.reaction;
     if (r && t - r.start > r.dur) r = this.reaction = null;
     const e = r ? t - r.start : 0;
@@ -298,8 +331,8 @@ export class Scene {
 
   private leftEdge(p: PetView, r: ActiveReaction | null): number {
     if (p.lightsOff) return 1;
-    let edge = 1;
-    if (p.giftAvailable || r?.kind === "gift") edge = PRESENT_X + S.presentBox.w + 2;
+    let edge = this.presentX(p, r);
+    if (p.giftAvailable || r?.kind === "gift") edge += S.presentBox.w + 2;
     if (p.celebration) edge += S.cake[0].w + 1;
     return edge;
   }
@@ -337,17 +370,19 @@ export class Scene {
       }
     }
 
-    // Cake and present sit on the left.
+    // The new egg, the present and the cake sit on the left.
+    if (this.showsEgg(p, r)) blit(f, S.nestEgg, 1, GROUND - S.nestEgg.h);
     if (!p.lightsOff) {
-      let lx = 1;
+      const px = this.presentX(p, r);
+      let lx = px;
       if (p.giftAvailable && r?.kind !== "gift") {
         const wiggle = t % 3000 < 400 ? (Math.floor(t / 100) % 2 ? 1 : 0) : 0;
-        blit(f, S.presentLid, PRESENT_X + wiggle, PRESENT_Y);
-        blit(f, S.presentBox, PRESENT_X, PRESENT_Y + S.presentLid.h);
-        if (Math.floor(t / 700) % 3 === 0) blit(f, S.sparkleSmall, PRESENT_X + 6, PRESENT_Y - 4);
+        blit(f, S.presentLid, px + wiggle, PRESENT_Y);
+        blit(f, S.presentBox, px, PRESENT_Y + S.presentLid.h);
+        if (Math.floor(t / 700) % 3 === 0) blit(f, S.sparkleSmall, px + 6, PRESENT_Y - 4);
       }
-      if (r?.kind === "gift") this.drawUnwrap(f, t, r, e);
-      if (p.giftAvailable || r?.kind === "gift") lx = PRESENT_X + S.presentBox.w + 2;
+      if (r?.kind === "gift") this.drawUnwrap(f, t, r, e, px);
+      if (p.giftAvailable || r?.kind === "gift") lx += S.presentBox.w + 2;
       if (p.celebration) blit(f, S.cake[Math.floor(t / 250) % 2], lx, GROUND - S.cake[0].h);
     }
 
@@ -527,29 +562,29 @@ export class Scene {
     return [bx, bw];
   }
 
-  private drawUnwrap(f: Frame, t: number, r: ActiveReaction, e: number) {
+  private drawUnwrap(f: Frame, t: number, r: ActiveReaction, e: number, px: number) {
     const boxY = PRESENT_Y + S.presentLid.h;
     if (e < LID_POP_MS) {
       const shake = Math.floor(t / 70) % 2 ? 1 : -1;
-      blit(f, S.presentLid, PRESENT_X + shake, PRESENT_Y);
-      blit(f, S.presentBox, PRESENT_X + shake, boxY);
+      blit(f, S.presentLid, px + shake, PRESENT_Y);
+      blit(f, S.presentBox, px + shake, boxY);
       return;
     }
-    blit(f, S.presentBox, PRESENT_X, boxY);
+    blit(f, S.presentBox, px, boxY);
     if (e < OPEN_MS) {
       const lift = Math.floor((e - LID_POP_MS) / 40);
-      blit(f, S.presentLid, PRESENT_X - Math.floor(lift / 3), PRESENT_Y - lift);
-      blit(f, S.sparkleBig, PRESENT_X + 1, PRESENT_Y - 2);
+      blit(f, S.presentLid, px - Math.floor(lift / 3), PRESENT_Y - lift);
+      blit(f, S.sparkleBig, px + 1, PRESENT_Y - 2);
       return;
     }
     if (!r.item) return;
     const item = TREASURE_BITMAPS[r.item];
     const rise = Math.min(6, Math.floor((e - OPEN_MS) / 60));
     const iy = boxY - item.h - rise + 3 + (Math.floor(t / 500) % 2);
-    blit(f, item, PRESENT_X - 1, Math.max(0, iy));
-    sparkles(f, t, PRESENT_X + 4, Math.max(0, iy), 4);
-    if (r.item === "crown") sparkles(f, t + 100, PRESENT_X + 10, Math.max(0, iy) + 4, 2);
-    if (r.isNew && Math.floor(t / 300) % 4 !== 0) drawText(f, "NEW!", PRESENT_X + 10, 1);
+    blit(f, item, px - 1, Math.max(0, iy));
+    sparkles(f, t, px + 4, Math.max(0, iy), 4);
+    if (r.item === "crown") sparkles(f, t + 100, px + 10, Math.max(0, iy) + 4, 2);
+    if (r.isNew && Math.floor(t / 300) % 4 !== 0) drawText(f, "NEW!", px + 10, 1);
   }
 
   private wander(t: number, step: number, min: number, max: number) {
@@ -589,12 +624,39 @@ export class Scene {
     if (hatching) sparkles(f, t, x, y, S.egg.w);
   }
 
+  private drawFarewell(f: Frame, old: PetView, egg: PetView, t: number, e: number) {
+    if (e >= FAREWELL_WALK_MS) return this.drawEgg(f, egg, t, e < FAREWELL_WALK_MS + 600);
+    const still = reducedMotion();
+    const body = bodyFor(old);
+    const { w, h } = bodySize(body);
+    const middle = Math.floor((W - w) / 2);
+    // 0 while it says goodbye, then up to 1 on its way out.
+    const walk = still ? 0 : Math.max(0, (e - FAREWELL_HOP_MS) / (FAREWELL_WALK_MS - FAREWELL_HOP_MS));
+    // The Meadow comes in from the right to meet it.
+    const slide = still ? 0 : Math.round(W * (1 - Math.min(1, walk * 2.5)));
+    const sway = still ? 0 : Math.floor(t / 600) % 2;
+    [2, 0, 3, 1, 2, 0].forEach((plant, i) => {
+      const sprite = S.PLANTS[plant][sway];
+      blit(f, sprite, 1 + i * 8 + slide, GROUND - sprite.h);
+    });
+    const flutter = Math.floor(t / 200) % 2;
+    blit(f, S.butterfly[still ? 0 : flutter], 38 + slide - Math.round(walk * 6), 6 + (still ? 0 : flutter));
+    const hop = still || walk > 0 ? 0 : HOP[Math.floor(e / 80) % HOP.length];
+    const x = middle + Math.round(walk * (W - middle + 2));
+    const step = walk > 0 ? Math.floor(t / 200) % 2 : 0;
+    drawHammi(f, body, x, GROUND - h + hop, { frame: step, expr: "happy", look: walk > 0 ? 1 : 0, hat: hatFor(old) });
+    if (still) blit(f, S.heart, x + w + 1, GROUND - h);
+    else floatHearts(f, e, x, GROUND - h, w);
+  }
+
   private drawSleeping(f: Frame, p: PetView, body: S.Body, t: number, r: ActiveReaction | null) {
     const { w, h } = bodySize(body);
     const right = p.poops > 0 && !p.lightsOff ? 35 : 47;
-    const x = Math.floor((right - w) / 2);
+    const egg = this.showsEgg(p, r);
+    const x = Math.max(egg ? S.nestEgg.w + 4 : 0, Math.floor((right - w) / 2));
     const top = GROUND - h;
 
+    if (egg) blit(f, S.nestEgg, 1, GROUND - S.nestEgg.h);
     if (!p.lightsOff)
       for (let i = 0; i < Math.min(4, p.poops); i++) blit(f, S.poop, POOPS[i][0], POOPS[i][1]);
 

@@ -6,11 +6,11 @@ use chrono_tz::Tz;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::types::Json;
-use sqlx::{FromRow, PgExecutor, PgPool, Postgres, Transaction};
+use sqlx::{FromRow, PgConnection, PgExecutor, PgPool, Postgres, Transaction};
 
 use crate::game::{self, Ctx, Happening, Pet, SpecialDay};
 use crate::notify::NotifyState;
-use crate::{codes, Clock};
+use crate::{codes, setup, Clock};
 
 #[derive(Serialize, FromRow)]
 pub struct Event {
@@ -67,7 +67,7 @@ fn repeat_count(existing: &str, text: &str) -> Option<u32> {
 pub struct World {
     pub tx: Transaction<'static, Postgres>,
     household_id: i64,
-    pet_id: i64,
+    pub pet_id: i64,
     pub now: DateTime<Utc>,
     pub tz: Tz,
     pub special_days: Vec<SpecialDay>,
@@ -79,16 +79,17 @@ impl World {
     /// Lock the household's pet, bring it up to the present and log what happened meanwhile.
     pub async fn open(pool: &PgPool, clock: &Clock, household_id: i64) -> Result<Self> {
         let mut tx = pool.begin().await?;
-        let (pet_id, Json(pet), Json(notify), tz, Json(special_days)): (_, _, _, String, _) = sqlx::query_as(
-            "SELECT p.id, p.pet, p.notify, h.tz, h.special_days
-             FROM pets p JOIN households h ON h.id = p.household_id
-             WHERE p.household_id = $1 AND p.moved_to_meadow_at IS NULL
-             FOR UPDATE OF p",
-        )
-        .bind(household_id)
-        .fetch_one(&mut *tx)
-        .await
-        .context("loading the pet")?;
+        let sql = "SELECT p.id, p.pet, p.notify, h.tz, h.special_days
+                   FROM pets p JOIN households h ON h.id = p.household_id
+                   WHERE p.household_id = $1 AND p.moved_to_meadow_at IS NULL
+                   FOR UPDATE OF p";
+        let mut row = sqlx::query_as(sql).bind(household_id).fetch_optional(&mut *tx).await.context("loading the pet")?;
+        if row.is_none() {
+            // The pet moved to the Meadow while we waited for its lock. A second look finds the new egg.
+            row = sqlx::query_as(sql).bind(household_id).fetch_optional(&mut *tx).await.context("loading the pet")?;
+        }
+        let (pet_id, Json(pet), Json(notify), tz, Json(special_days)): (_, _, _, String, _) =
+            row.context("the household has no pet")?;
         let tz = tz.parse().map_err(|e| anyhow::anyhow!("household time zone: {e}"))?;
         // Read the clock only now that we have the lock, so time never runs backwards between lock holders.
         let mut world = World { tx, household_id, pet_id, now: clock.now(), tz, special_days, pet, notify };
@@ -114,6 +115,7 @@ impl World {
                 Happening::WokeUp => format!("{name} woke up"),
                 Happening::Birthday(weeks) => game::birthday_text(&name, *weeks),
                 Happening::SpecialDay(text) => text.clone(),
+                Happening::NewEgg => format!("A new egg turned up beside {name} 🥚"),
                 Happening::Pooped | Happening::Wished(_) => continue,
             };
             self.add_event(self.pet.last_tick, &name, &text).await?;
@@ -124,24 +126,37 @@ impl World {
 
     /// Save the pet and everything else done in this transaction, and let go of the lock.
     pub async fn commit(mut self) -> Result<()> {
+        self.save().await?;
+        Ok(self.tx.commit().await?)
+    }
+
+    async fn save(&mut self) -> Result<()> {
         sqlx::query("UPDATE pets SET pet = $1, notify = $2 WHERE id = $3")
             .bind(Json(&self.pet))
             .bind(Json(&self.notify))
             .bind(self.pet_id)
             .execute(&mut *self.tx)
             .await?;
-        Ok(self.tx.commit().await?)
+        Ok(())
+    }
+
+    /// Move the pet to the Meadow for good and carry on with a new egg.
+    pub async fn move_to_meadow(&mut self, who: &str, egg_name: String) -> Result<()> {
+        self.add_event(self.now, who, &format!("{who} walked {} to the Meadow 🌼", self.pet.name)).await?;
+        self.save().await?;
+        sqlx::query("UPDATE pets SET moved_to_meadow_at = $1 WHERE id = $2")
+            .bind(self.now)
+            .bind(self.pet_id)
+            .execute(&mut *self.tx)
+            .await?;
+        self.pet = self.pet.successor(egg_name, self.now);
+        self.notify = NotifyState::default();
+        self.pet_id = setup::lay_egg(&mut self.tx, self.household_id, &self.pet).await?;
+        self.add_event(self.now, who, &format!("{who} found a little egg and named it {} 🥚", self.pet.name)).await
     }
 
     pub async fn add_event(&mut self, at: DateTime<Utc>, who: &str, text: &str) -> Result<()> {
-        sqlx::query("INSERT INTO events (household_id, pet_id, at, who, text) VALUES ($1, $2, $3, $4, $5)")
-            .bind(self.household_id)
-            .bind(self.pet_id)
-            .bind(at)
-            .bind(who)
-            .bind(text)
-            .execute(&mut *self.tx)
-            .await?;
+        insert_event(&mut self.tx, self.household_id, self.pet_id, at, who, text).await?;
         sqlx::query(
             "DELETE FROM events WHERE pet_id = $1
              AND id <= (SELECT id FROM events WHERE pet_id = $1 ORDER BY id DESC OFFSET 200 LIMIT 1)",
@@ -152,25 +167,9 @@ impl World {
         Ok(())
     }
 
-    /// Like `add_event`, but if the newest entry is the same text by the same person within 30 minutes,
-    /// bump it to "<text> (×N)" instead of adding a line.
+    /// Like `add_event`, but a repeat only counts up the previous line.
     pub async fn add_or_merge_event(&mut self, who: &str, text: &str) -> Result<()> {
-        let last: Option<(i64, DateTime<Utc>, String, String)> =
-            sqlx::query_as("SELECT id, at, who, text FROM events WHERE pet_id = $1 ORDER BY id DESC LIMIT 1")
-                .bind(self.pet_id)
-                .fetch_optional(&mut *self.tx)
-                .await?;
-        if let Some((id, last_at, last_who, last_text)) = last
-            && last_who == who
-            && self.now - last_at < Duration::minutes(30)
-            && let Some(count) = repeat_count(&last_text, text)
-        {
-            sqlx::query("UPDATE events SET at = $1, text = $2 WHERE id = $3")
-                .bind(self.now)
-                .bind(format!("{text} (×{})", count + 1))
-                .bind(id)
-                .execute(&mut *self.tx)
-                .await?;
+        if merge_event(&mut self.tx, self.pet_id, self.now, who, text).await? {
             return Ok(());
         }
         self.add_event(self.now, who, text).await
@@ -240,6 +239,80 @@ impl World {
             .await?;
         Ok(name)
     }
+}
+
+async fn insert_event(
+    db: &mut PgConnection,
+    household_id: i64,
+    pet_id: i64,
+    at: DateTime<Utc>,
+    who: &str,
+    text: &str,
+) -> Result<()> {
+    sqlx::query("INSERT INTO events (household_id, pet_id, at, who, text) VALUES ($1, $2, $3, $4, $5)")
+        .bind(household_id)
+        .bind(pet_id)
+        .bind(at)
+        .bind(who)
+        .bind(text)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// If the pet's newest entry is the same text by the same person within 30 minutes, bump it to "<text> (×N)".
+/// Returns whether it was.
+async fn merge_event(db: &mut PgConnection, pet_id: i64, now: DateTime<Utc>, who: &str, text: &str) -> Result<bool> {
+    let last: Option<(i64, DateTime<Utc>, String, String)> =
+        sqlx::query_as("SELECT id, at, who, text FROM events WHERE pet_id = $1 ORDER BY id DESC LIMIT 1")
+            .bind(pet_id)
+            .fetch_optional(&mut *db)
+            .await?;
+    if let Some((id, last_at, last_who, last_text)) = last
+        && last_who == who
+        && now - last_at < Duration::minutes(30)
+        && let Some(count) = repeat_count(&last_text, text)
+    {
+        sqlx::query("UPDATE events SET at = $1, text = $2 WHERE id = $3")
+            .bind(now)
+            .bind(format!("{text} (×{})", count + 1))
+            .bind(id)
+            .execute(db)
+            .await?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// The household's former pets, (id, pet, when it moved), first one first.
+pub async fn meadow(pool: &PgPool, household_id: i64) -> Result<Vec<(i64, Json<Pet>, DateTime<Utc>)>> {
+    let sql = "SELECT id, pet, moved_to_meadow_at FROM pets
+               WHERE household_id = $1 AND moved_to_meadow_at IS NOT NULL ORDER BY moved_to_meadow_at, id";
+    Ok(sqlx::query_as(sql).bind(household_id).fetch_all(pool).await?)
+}
+
+/// The whole diary of a pet in the Meadow, newest first. Empty for any other pet.
+pub async fn meadow_diary(db: impl PgExecutor<'_>, household_id: i64, pet_id: i64) -> Result<Vec<Event>> {
+    let sql = "SELECT e.at, e.who, e.text FROM events e JOIN pets p ON p.id = e.pet_id
+               WHERE p.household_id = $1 AND p.id = $2 AND p.moved_to_meadow_at IS NOT NULL ORDER BY e.id DESC";
+    Ok(sqlx::query_as(sql).bind(household_id).bind(pet_id).fetch_all(db).await?)
+}
+
+/// Cuddle a pet in the Meadow. Only its diary changes, and nothing is ever trimmed from it.
+/// Returns the diary, or None if this household has no such pet there.
+pub async fn meadow_cuddle(pool: &PgPool, clock: &Clock, member: &Member, pet_id: i64) -> Result<Option<Vec<Event>>> {
+    let mut tx = pool.begin().await?;
+    let sql = "SELECT pet->>'name' FROM pets
+               WHERE household_id = $1 AND id = $2 AND moved_to_meadow_at IS NOT NULL FOR UPDATE";
+    let name: Option<String> = sqlx::query_scalar(sql).bind(member.household_id).bind(pet_id).fetch_optional(&mut *tx).await?;
+    let Some(name) = name else { return Ok(None) };
+    let (now, text) = (clock.now(), format!("{} cuddled {name}", member.name));
+    if !merge_event(&mut tx, pet_id, now, &member.name, &text).await? {
+        insert_event(&mut tx, member.household_id, pet_id, now, &member.name, &text).await?;
+    }
+    let diary = meadow_diary(&mut *tx, member.household_id, pet_id).await?;
+    tx.commit().await?;
+    Ok(Some(diary))
 }
 
 /// Find a household by its code as typed. The first household's code can be anything and has to match exactly.

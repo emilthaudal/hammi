@@ -6,14 +6,21 @@ export const H = 32;
 export type Shade = 0 | 1 | 2;
 
 export class Frame {
-  readonly px = new Uint8Array(W * H);
+  readonly px: Uint8Array;
+
+  constructor(
+    readonly w = W,
+    readonly h = H,
+  ) {
+    this.px = new Uint8Array(w * h);
+  }
 
   clear() {
     this.px.fill(0);
   }
 
   set(x: number, y: number, v: Shade) {
-    if (x >= 0 && x < W && y >= 0 && y < H) this.px[y * W + x] = v;
+    if (x >= 0 && x < this.w && y >= 0 && y < this.h) this.px[y * this.w + x] = v;
   }
 
   rect(x: number, y: number, w: number, h: number, v: Shade) {
