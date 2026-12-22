@@ -62,6 +62,13 @@ export async function enablePush(token: string): Promise<PushStatus> {
   return "on";
 }
 
+/** If this device gets notifications, make them come from the household it just logged in to. */
+export async function movePush(token: string) {
+  if (!supported() || Notification.permission !== "granted") return;
+  const sub = await (await registration())?.pushManager.getSubscription();
+  if (sub) await api.subscribe(token, sub.toJSON());
+}
+
 export async function disablePush(token: string): Promise<PushStatus> {
   const sub = await (await registration())?.pushManager.getSubscription();
   if (sub) {

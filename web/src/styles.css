@@ -472,10 +472,16 @@ h2 {
   background: var(--accent);
   color: var(--accent-ink);
   white-space: nowrap;
+  transition: transform 0.12s ease-out;
 }
 
 .btn:disabled {
   opacity: 0.5;
+}
+
+.btn:active:not(:disabled),
+.people button:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .btn.secondary {
@@ -487,6 +493,87 @@ h2 {
 .btn.wide {
   width: 100%;
   margin-top: 16px;
+}
+
+.btn.wide + .btn.wide {
+  margin-top: 8px;
+}
+
+.dialog {
+  max-width: 420px;
+}
+
+.dialog p {
+  margin: 10px 0 0;
+  line-height: 1.45;
+}
+
+.card h2,
+.dialog p {
+  overflow-wrap: anywhere;
+}
+
+.card header .link {
+  white-space: nowrap;
+}
+
+.code {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  letter-spacing: 0.06em;
+}
+
+/* The household's code on a little LCD, in the colours of the game's screen. */
+.ticket {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 9px 3px 0;
+  padding: 14px;
+  border-radius: 8px;
+  background: #c3cea0;
+  color: #2b3424;
+  text-align: center;
+  overflow-wrap: anywhere;
+  box-shadow:
+    inset 0 2px 6px rgba(0, 0, 0, 0.28),
+    0 0 0 3px #d9c9bd;
+}
+
+.ticket span {
+  font-size: 0.85rem;
+}
+
+.ticket .code {
+  font-size: 1.5rem;
+  user-select: all;
+  -webkit-user-select: all;
+}
+
+.people {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  max-height: 40vh;
+  overflow-y: auto;
+  display: grid;
+  gap: 8px;
+}
+
+.people button {
+  width: 100%;
+  min-height: 48px;
+  padding: 8px 14px;
+  border: 2px solid var(--field-edge);
+  border-radius: 12px;
+  background: var(--field);
+  font-weight: 700;
+  text-align: left;
+  overflow-wrap: anywhere;
+  transition: transform 0.12s ease-out;
+}
+
+.people button:disabled {
+  opacity: 0.5;
 }
 
 .link {

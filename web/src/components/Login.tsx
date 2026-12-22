@@ -1,8 +1,8 @@
-import { useMemo, useState, type FormEvent } from "react";
-import { api, UnauthorizedError } from "../api";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { api, codeError } from "../api";
 import { Scene } from "../game/scene";
 import type { Session } from "../storage";
-import type { PetView } from "../types";
+import type { Household, PetView } from "../types";
 import { Lcd } from "./Lcd";
 
 const DEMO: PetView = {
@@ -27,30 +27,73 @@ const DEMO: PetView = {
   favouriteFood: null,
 };
 
-export function Login({ onLogin }: { onLogin: (s: Session) => void }) {
+type Props = {
+  /** The code from an invite link. */
+  invite: string | null;
+  onLogin: (s: Session) => void;
+  /** Set when already logged in to another household. */
+  onCancel?: () => void;
+};
+
+export function Login({ invite, onLogin, onCancel }: Props) {
   const scene = useMemo(() => {
     const s = new Scene();
     s.setPet(DEMO);
     return s;
   }, []);
-  const [passcode, setPasscode] = useState("");
+  const [code, setCode] = useState(invite ?? "");
+  const [home, setHome] = useState<(Household & { members: string[] }) | null>(null);
+  const [adding, setAdding] = useState(false);
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(invite !== null);
 
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!passcode || !name.trim()) return setError("Fill in both fields.");
+  const open = useCallback(async (code: string) => {
     setBusy(true);
     setError(null);
     try {
-      const res = await api.login(passcode, name.trim());
-      onLogin({ token: res.token, name: res.name });
-    } catch (err) {
-      setError(err instanceof UnauthorizedError ? "That's not the right passcode." : "Couldn't reach Hammi. Try again.");
+      const found = await api.code(code);
+      setHome(found);
+      setAdding(found.members.length === 0);
+    } catch (e) {
+      setError(codeError(e));
     } finally {
       setBusy(false);
     }
+  }, []);
+
+  useEffect(() => {
+    if (invite) open(invite);
+  }, [invite, open]);
+
+  const enter = async (name: string) => {
+    if (!home) return;
+    setBusy(true);
+    setError(null);
+    try {
+      onLogin(await api.login(home.code, name));
+    } catch (e) {
+      setError(codeError(e));
+      setBusy(false);
+    }
+  };
+
+  const submitCode = (e: FormEvent) => {
+    e.preventDefault();
+    if (!code.trim()) return setError("Type your household's code first.");
+    open(code);
+  };
+
+  const submitName = (e: FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) return setError("Type your name first.");
+    enter(name);
+  };
+
+  const back = () => {
+    if (onCancel) return onCancel();
+    setHome(null);
+    setError(null);
   };
 
   return (
@@ -60,32 +103,87 @@ export function Login({ onLogin }: { onLogin: (s: Session) => void }) {
       </div>
       <h1>Hammi</h1>
       <p className="muted">A little hamster to look after together.</p>
-      <form className="card" onSubmit={submit}>
-        <div className="field">
-          <label htmlFor="passcode">Household passcode</label>
-          <input
-            id="passcode"
-            type="password"
-            autoComplete="current-password"
-            value={passcode}
-            onChange={(e) => setPasscode(e.target.value)}
-          />
-        </div>
-        <div className="field">
-          <label htmlFor="your-name">Your name</label>
-          <input
-            id="your-name"
-            autoComplete="given-name"
-            maxLength={24}
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-          />
-        </div>
-        {error && <p className="error">{error}</p>}
-        <button type="submit" className="btn wide" disabled={busy}>
-          {busy ? "Opening…" : "Say hi to Hammi"}
-        </button>
-      </form>
+      {!home ? (
+        <form className="card" onSubmit={submitCode}>
+          <div className="field">
+            <label htmlFor="code">Household code</label>
+            <input
+              id="code"
+              className="code"
+              autoComplete="off"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+            />
+            <p className="muted small">Anyone who already looks after Hammi can find it in Settings.</p>
+          </div>
+          {error && (
+            <p className="error" role="alert">
+              {error}
+            </p>
+          )}
+          <button type="submit" className="btn wide" disabled={busy}>
+            {busy ? "Opening…" : "Continue"}
+          </button>
+          {onCancel && (
+            <button type="button" className="btn secondary wide" onClick={onCancel}>
+              Back to my Hammi
+            </button>
+          )}
+        </form>
+      ) : (
+        <section className="card">
+          <header>
+            <h2>{home.name}</h2>
+            <button type="button" className="link" onClick={back}>
+              {onCancel ? "Cancel" : "Other code"}
+            </button>
+          </header>
+          {home.members.length > 0 && (
+            <>
+              <p className="muted small">Who are you?</p>
+              <ul className="people">
+                {home.members.map((member) => (
+                  <li key={member}>
+                    <button type="button" disabled={busy} onClick={() => enter(member)}>
+                      {member}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+          {adding ? (
+            <form className="field" onSubmit={submitName}>
+              <label htmlFor="your-name">Your name</label>
+              <div className="row">
+                <input
+                  id="your-name"
+                  autoComplete="given-name"
+                  autoFocus
+                  maxLength={24}
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                />
+                <button type="submit" className="btn" disabled={busy}>
+                  Say hi
+                </button>
+              </div>
+            </form>
+          ) : (
+            <button type="button" className="btn secondary wide" disabled={busy} onClick={() => setAdding(true)}>
+              I'm someone new
+            </button>
+          )}
+          {error && (
+            <p className="error" role="alert">
+              {error}
+            </p>
+          )}
+        </section>
+      )}
     </main>
   );
 }

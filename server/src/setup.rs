@@ -12,7 +12,7 @@ use chrono_tz::Tz;
 use rusqlite::{Connection, OpenFlags, Row};
 use serde_json::Value;
 use sqlx::types::Json;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 
 use crate::db::{token_hash, Event, PushSub, Treasure};
 use crate::game::{Pet, SpecialDay};
@@ -132,6 +132,26 @@ fn rows<T>(db: &Connection, sql: &str, read: impl FnMut(&Row) -> rusqlite::Resul
     rows.with_context(|| sql.to_string())
 }
 
+pub async fn insert_household(
+    db: &mut PgConnection,
+    name: &str,
+    code: &str,
+    tz: Tz,
+    special_days: &[SpecialDay],
+) -> Result<i64> {
+    let sql = "INSERT INTO households (name, code, tz, special_days) VALUES ($1, $2, $3, $4) RETURNING id";
+    Ok(sqlx::query_scalar(sql).bind(name).bind(code).bind(tz.name()).bind(Json(special_days)).fetch_one(db).await?)
+}
+
+const INSERT_PET: &str = "INSERT INTO pets (household_id, pet, notify, created_at) VALUES ($1, $2, $3, $4) RETURNING id";
+
+/// A new egg, which starts hatching at the household's first login.
+pub async fn lay_egg(db: &mut PgConnection, household: i64, now: DateTime<Utc>) -> Result<()> {
+    let egg = Pet::new(now);
+    sqlx::query(INSERT_PET).bind(household).bind(Json(&egg)).bind(Json(NotifyState::default())).bind(egg.created_at).execute(db).await?;
+    Ok(())
+}
+
 /// Make sure there is a household. Does nothing once there is one.
 pub async fn first_household(pool: &PgPool, clock: &Clock) -> Result<()> {
     let mut tx = pool.begin().await?;
@@ -153,30 +173,16 @@ pub async fn first_household(pool: &PgPool, clock: &Clock) -> Result<()> {
         (Err(_), path) => Some(import(path)?),
     };
 
-    let household: i64 =
-        sqlx::query_scalar("INSERT INTO households (name, code, tz, special_days) VALUES ('Home', $1, $2, $3) RETURNING id")
-            .bind(code)
-            .bind(tz.name())
-            .bind(Json(&special_days))
-            .fetch_one(&mut *tx)
-            .await?;
-    let insert_pet = "INSERT INTO pets (household_id, pet, notify, created_at) VALUES ($1, $2, $3, $4) RETURNING id";
+    let household = insert_household(&mut tx, "Home", &code, tz, &special_days).await?;
 
     let Some(legacy) = legacy else {
-        let pet = Pet::new(clock.now());
-        sqlx::query(insert_pet)
-            .bind(household)
-            .bind(Json(&pet))
-            .bind(Json(NotifyState::default()))
-            .bind(pet.created_at)
-            .execute(&mut *tx)
-            .await?;
+        lay_egg(&mut tx, household, clock.now()).await?;
         tx.commit().await?;
         tracing::info!("no pet yet, laid a new egg; {} special day(s)", special_days.len());
         return Ok(());
     };
 
-    let pet_id: i64 = sqlx::query_scalar(insert_pet)
+    let pet_id: i64 = sqlx::query_scalar(INSERT_PET)
         .bind(household)
         .bind(Json(&legacy.pet))
         .bind(Json(&legacy.notify))

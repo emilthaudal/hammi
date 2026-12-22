@@ -4,6 +4,8 @@ export type Mood = "happy" | "okay" | "sad";
 
 export type PetEvent = { at: string; who: string; text: string };
 
+export type Household = { name: string; code: string };
+
 export type PetView = {
   name: string;
   stage: Stage;

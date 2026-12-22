@@ -1,6 +1,8 @@
+use std::time::Instant;
+
 use axum::{
     extract::{FromRequestParts, State},
-    http::{request::Parts, StatusCode},
+    http::{request::Parts, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -8,14 +10,17 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::db::{self, Event, Member, PushSub, Treasure, World};
+use crate::codes::Address;
+use crate::db::{self, Event, Household, Member, PushSub, Treasure, World};
 use crate::game::{Action, ActionKind, Food, Form, Game, Mood, Stage};
 use crate::{gifts, Shared};
 
 pub fn router(state: Shared) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/code", post(check_code))
         .route("/api/login", post(login))
+        .route("/api/household", get(get_household).post(rename_household))
         .route("/api/state", get(get_state))
         .route("/api/action", post(action))
         .route("/api/rename", post(rename))
@@ -27,7 +32,7 @@ pub fn router(state: Shared) -> Router {
         .with_state(state)
 }
 
-pub struct ApiError(StatusCode, String);
+pub struct ApiError(StatusCode, pub String);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -65,7 +70,9 @@ impl FromRequestParts<Shared> for Member {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or_else(unauthorized)?;
-        db::member_by_token(&state.pool, token).await?.ok_or_else(unauthorized)
+        let member = db::member_by_token(&state.pool, token).await?.ok_or_else(unauthorized)?;
+        state.guesses.logged_in(Address::of(&parts.headers));
+        Ok(member)
     }
 }
 
@@ -136,12 +143,56 @@ fn clean_text<'a>(what: &str, raw: &'a str) -> ApiResult<&'a str> {
     Ok(text)
 }
 
-fn clean_name(raw: &str, max: usize) -> ApiResult<String> {
+pub fn clean_name(raw: &str, max: usize) -> ApiResult<String> {
     let name = clean_text("name", raw)?;
     if name.is_empty() || name.chars().count() > max {
         return Err(bad_request(&format!("name must be 1–{max} characters")));
     }
     Ok(name.to_string())
+}
+
+pub const HOUSEHOLD_NAME_MAX: usize = 32;
+
+/// The household with this code, unless there have been too many wrong ones.
+async fn enter(s: &Shared, headers: &HeaderMap, code: &str) -> ApiResult<Household> {
+    let code = clean_text("code", code)?;
+    let from = Address::of(headers);
+    if !s.guesses.allow(from, Instant::now()) {
+        let text = "That's a lot of tries! Take a little break and try again in ten minutes.";
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, text.into()));
+    }
+    let found = db::household_by_code(&s.pool, code).await;
+    if !matches!(found, Ok(None)) {
+        s.guesses.was_right(from);
+    }
+    found?.ok_or(ApiError(StatusCode::UNAUTHORIZED, "that's not a code we know".into()))
+}
+
+#[derive(Deserialize)]
+struct CodeReq {
+    code: String,
+}
+
+#[derive(Serialize)]
+struct CodeRes {
+    #[serde(flatten)]
+    household: Household,
+    members: Vec<String>,
+}
+
+async fn check_code(State(s): State<Shared>, headers: HeaderMap, Json(req): Json<CodeReq>) -> ApiResult<Json<CodeRes>> {
+    let household = enter(&s, &headers, &req.code).await?;
+    let members = db::members(&s.pool, household.id).await?.into_iter().map(|(_, name)| name).collect();
+    Ok(Json(CodeRes { household, members }))
+}
+
+async fn get_household(State(s): State<Shared>, who: Member) -> ApiResult<Json<Household>> {
+    Ok(Json(db::household(&s.pool, who.household_id).await?))
+}
+
+async fn rename_household(State(s): State<Shared>, who: Member, Json(req): Json<RenameReq>) -> ApiResult<Json<Household>> {
+    let name = clean_name(&req.name, HOUSEHOLD_NAME_MAX)?;
+    Ok(Json(db::rename_household(&s.pool, who.household_id, &name).await?))
 }
 
 #[derive(Deserialize)]
@@ -156,15 +207,12 @@ struct LoginRes {
     name: String,
 }
 
-async fn login(State(s): State<Shared>, Json(req): Json<LoginReq>) -> ApiResult<Json<LoginRes>> {
-    let passcode = clean_text("passcode", &req.passcode)?;
-    let Some(household_id) = db::household_by_code(&s.pool, passcode).await? else {
-        return Err(ApiError(StatusCode::UNAUTHORIZED, "that's not the passcode".into()));
-    };
+async fn login(State(s): State<Shared>, headers: HeaderMap, Json(req): Json<LoginReq>) -> ApiResult<Json<LoginRes>> {
+    let household = enter(&s, &headers, &req.passcode).await?;
     let name = clean_name(&req.name, 24)?;
     let token = hex::encode(rand::random::<[u8; 32]>());
-    let mut w = World::open(&s.pool, &s.clock, household_id).await?;
-    w.create_session(&token, &name).await?;
+    let mut w = World::open(&s.pool, &s.clock, household.id).await?;
+    let name = w.create_session(&token, &name).await?;
     if w.pet.find_egg(w.now) {
         w.add_event(w.now, &name, &format!("{name} found a little egg 🥚")).await?;
     }
