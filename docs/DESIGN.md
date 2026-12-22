@@ -32,12 +32,12 @@ If `LEGACY_SQLITE_PATH` (or `DATABASE_PATH`) is set, the pet and everything arou
 A household has a **code** and an **invite link**, no email or passwords. Whoever has the code can see the members' names, sign in as any of them or add a new one. Signing in gives a long-lived token; the name appears in the diary.
 
 - **Codes** are 8 random characters shown as `XXXX-XXXX`, without the look-alikes 0/O and 1/I/L. Capitals, dashes and spaces don't matter when typing one. The first household keeps `HAMMI_PASSCODE` as its code, which has to match exactly.
-- **Invite link:** `https://<host>/#join=<code>`. The fragment never reaches the server or its logs, and the app removes it from the address bar. Someone who is already in another household is asked before moving, and a device that gets notifications then gets them from the new household.
+- **Invite link:** `https://<host>/#join=<code>`. The fragment never reaches the server or its logs, and the app removes it from the address bar. Someone who is already in another household is asked before moving, and a device that gets notifications then gets them from the new household. The app tells the server again each time it opens, and Settings says so when that fails.
 - **Settings** shows the code, shares the link and lets any member rename the household. On iPhone the Home Screen app may not share Safari's login, so Settings says it may ask for the code once.
 
-**Wrong codes** are limited in memory, per 10 minutes: 10 from one address (an IPv6 /48 counts as one) and 300 from everyone together. After that the answer is 429, also for a right code. Right codes don't count, everyone who is signed in is unaffected, and the shared limit doesn't apply to addresses where someone signed in has used the app since the server started, so an attack from elsewhere doesn't lock a family out at home. Someone new, somewhere new, may have to wait it out. Every wrong code gets the same answer from the same single query.
+**Wrong codes** are limited in memory, per 10 minutes: 10 from one address (an IPv6 /48 counts as one) and 300 from everyone together. After that the answer is 429, also for a right code. Right codes don't count, and everyone who is signed in is unaffected. An address where someone signed in has used the app since the server started gets 60 instead, whatever the others do, so neither an attack from elsewhere nor a guessing neighbour easily locks a family out at home. Someone new, somewhere new, may have to wait it out. Every wrong code gets the same answer from the same single query.
 
-The address is `X-Real-IP` and nothing else. Railway's edge overwrites it on every request, and takes it from `CF-Connecting-IP` only when Cloudflare's own (IPv4) addresses connect. `CF-Connecting-IP` itself reaches the server unchecked, so anyone who goes around Cloudflare can forge it. If `X-Real-IP` ever were forgeable, the shared limit still holds.
+The address is `X-Real-IP` and nothing else. Railway's edge overwrites it on every request, and takes it from `CF-Connecting-IP` only when Cloudflare's own (IPv4) addresses connect. `CF-Connecting-IP` itself reaches the server unchecked, so anyone who goes around Cloudflare can forge it. If `X-Real-IP` ever were forgeable, the shared limit still holds. An `X-Real-IP` inside [Cloudflare's own ranges](https://www.cloudflare.com/ips) can be any number of visitors, so only the shared limit applies to it.
 
 ### New households
 
@@ -46,9 +46,10 @@ Run in the deployed container (`railway ssh`), after the server has started once
 ```
 hammi-server new-household "<name>" [--tz Europe/Copenhagen]   makes a household with a new egg, prints its code and invite link
 hammi-server households                                        lists id, name, number of members and creation date, never codes
+hammi-server new-code <household id>                           replaces the household's code, prints the new one and its link
 ```
 
-The egg starts hatching at the household's first sign-in. Codes, tokens and names are never logged.
+The egg starts hatching at the household's first sign-in. A new code stops the old one and its invite links from working, also `HAMMI_PASSCODE` for the first household; everyone signed in stays signed in. Codes, tokens and names are never logged.
 
 ## Pet state
 
@@ -205,6 +206,14 @@ type PetView = {
   favouriteFood: "seeds" | "carrot" | "corn" | "sunflower" | "strawberry" | "peanut" | null; // once discovered
 };
 ```
+
+A request to `/api` that takes longer than 30 s is answered with 503.
+
+## HTTP
+
+The server serves the built web app too. Vite's hashed files under `/assets` are cached for ever (`immutable`), and a missing one is a 404. Every other static path is `no-cache`, and a path that isn't a file gets `index.html`. Text responses over 1 KB are compressed, images are not. Every response has `nosniff`, `Referrer-Policy: no-referrer` and a `Content-Security-Policy` that only allows the app's own origin and no framing.
+
+The service worker keeps the last page and its assets for offline use. It serves hashed assets from that cache without asking the server again, and drops those of older builds when it sees a new page.
 
 ## Configuration
 

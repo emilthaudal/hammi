@@ -138,7 +138,7 @@ async fn view(w: &mut World, member_id: i64) -> ApiResult<PetView> {
 fn clean_text<'a>(what: &str, raw: &'a str) -> ApiResult<&'a str> {
     let text = raw.trim();
     if text.chars().any(char::is_control) {
-        return Err(bad_request(&format!("{what} can't contain control characters")));
+        return Err(bad_request(&format!("That {what} has a character in it that Hammi can't read. Try typing it again.")));
     }
     Ok(text)
 }
@@ -146,7 +146,7 @@ fn clean_text<'a>(what: &str, raw: &'a str) -> ApiResult<&'a str> {
 pub fn clean_name(raw: &str, max: usize) -> ApiResult<String> {
     let name = clean_text("name", raw)?;
     if name.is_empty() || name.chars().count() > max {
-        return Err(bad_request(&format!("name must be 1–{max} characters")));
+        return Err(bad_request(&format!("Pick a name of 1 to {max} characters.")));
     }
     Ok(name.to_string())
 }
@@ -157,15 +157,20 @@ pub const HOUSEHOLD_NAME_MAX: usize = 32;
 async fn enter(s: &Shared, headers: &HeaderMap, code: &str) -> ApiResult<Household> {
     let code = clean_text("code", code)?;
     let from = Address::of(headers);
-    if !s.guesses.allow(from, Instant::now()) {
+    let too_many = || {
         let text = "That's a lot of tries! Take a little break and try again in ten minutes.";
-        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, text.into()));
+        ApiError(StatusCode::TOO_MANY_REQUESTS, text.into())
+    };
+    if !s.guesses.allow(from, Instant::now()) {
+        return Err(too_many());
     }
-    let found = db::household_by_code(&s.pool, code).await;
-    if !matches!(found, Ok(None)) {
-        s.guesses.was_right(from);
+    let found = db::household_by_code(&s.pool, code).await?;
+    // Asked again, because other tries may have been answered meanwhile.
+    let allowed = if found.is_some() { s.guesses.allow(from, Instant::now()) } else { s.guesses.wrong(from, Instant::now()) };
+    if !allowed {
+        return Err(too_many());
     }
-    found?.ok_or(ApiError(StatusCode::UNAUTHORIZED, "that's not a code we know".into()))
+    found.ok_or(ApiError(StatusCode::UNAUTHORIZED, "that's not a code we know".into()))
 }
 
 #[derive(Deserialize)]

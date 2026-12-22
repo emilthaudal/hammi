@@ -733,6 +733,35 @@ async fn health_needs_postgres() {
     assert_eq!(res.status(), 503);
 }
 
+#[tokio::test]
+async fn static_files_are_cached_by_kind_and_never_faked() {
+    let (url, _) = database().await;
+    let web = tempfile::tempdir().unwrap();
+    std::fs::create_dir(web.path().join("assets")).unwrap();
+    std::fs::write(web.path().join("index.html"), "<!doctype html>").unwrap();
+    std::fs::write(web.path().join("sw.js"), "// sw").unwrap();
+    std::fs::write(web.path().join("assets/index-abc.js"), "x".repeat(5000)).unwrap();
+    let server = Server::start(&url, &[("STATIC_DIR", web.path().to_str().unwrap())]).await;
+    let get = async |path: &str| {
+        let req = reqwest::Client::new().get(format!("{}{path}", server.base)).header("accept-encoding", "gzip");
+        let res = req.send().await.unwrap();
+        let header = |name: &str| res.headers().get(name).map_or("", |v| v.to_str().unwrap()).to_string();
+        assert_eq!(header("x-content-type-options"), "nosniff", "{path}");
+        assert_eq!(header("referrer-policy"), "no-referrer", "{path}");
+        assert!(header("content-security-policy").contains("frame-ancestors 'none'"), "{path}");
+        (res.status().as_u16(), header("cache-control"), header("content-encoding"))
+    };
+    let answer = |status: u16, cache: &str, encoding: &str| (status, cache.to_string(), encoding.to_string());
+
+    assert_eq!(get("/assets/index-abc.js").await, answer(200, "public, max-age=31536000, immutable", "gzip"));
+    assert_eq!(get("/assets/gone.js").await, answer(404, "no-cache", ""));
+    for path in ["/", "/index.html", "/sw.js", "/somewhere/else"] {
+        assert_eq!(get(path).await, answer(200, "no-cache", ""), "{path}");
+    }
+    assert_eq!(get("/api/health").await, answer(200, "", ""));
+    server.stop().await;
+}
+
 /// Run an admin command and return its output.
 async fn admin(url: &str, args: &[&str]) -> Result<String, String> {
     let out = Command::new(env!("CARGO_BIN_EXE_hammi-server")).env_clear().env("DATABASE_URL", url).args(args).output().await.unwrap();
@@ -778,9 +807,23 @@ async fn admin_commands_make_and_list_households() {
 
     server.post(&token, "household", json!({ "name": "Farmors hus" })).await;
     server.post("", "code", json!({ "code": "WRNG-CQDE" })).await;
+
+    // A new code replaces the old one, here and in the first household, and nobody is logged out.
+    let first = server.login("secret-code", "Emil").await;
+    let renew = async |id: &str| admin(&url, &["new-code", id]).await.unwrap().split_once("Code:   ").unwrap().1.lines().next().unwrap().to_string();
+    let check = async |code: &str| server.post("", "code", json!({ "code": code })).await.0;
+    let codes = [renew(rows[1][0]).await, renew(rows[0][0]).await];
+    assert_eq!((check(code).await, check("secret-code").await), (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED));
+    assert_eq!(server.post("", "code", json!({ "code": codes[0] })).await.1["members"], json!(["Mormor", "Morfar"]));
+    assert_eq!(server.get(&token, "household").await, json!({ "name": "Farmors hus", "code": codes[0] }));
+    assert_eq!(server.get(&first, "household").await, json!({ "name": "Home", "code": codes[1] }));
+    assert!(admin(&url, &["new-code", "999"]).await.unwrap_err().contains("no household 999"));
+    for bad in [&["new-code"][..], &["new-code", "Home"]] {
+        admin(&url, bad).await.unwrap_err();
+    }
     let log = server.log();
     assert!(log.contains("listening"));
-    for secret in [code, &code.replace('-', ""), "WRNG", "secret-code", &token, "Mormor", "Morfar", "Farmor"] {
+    for secret in [code, &codes[0], &codes[1], &code.replace('-', ""), "WRNG", "secret-code", &token, "Mormor", "Morfar", "Farmor"] {
         assert!(!log.contains(secret), "{secret} is in the log:\n{log}");
     }
 }
@@ -859,8 +902,34 @@ async fn wrong_codes_are_limited() {
     // At home the right code still works, and so does everyone who is logged in.
     assert_eq!(guess("secret-code", "192.0.2.1", "10.0.0.1").await, 200);
     assert_eq!(server.get(&token, "state").await["stage"], "egg");
-    for _ in 0..10 {
+    for _ in 0..60 {
         assert_eq!(guess("wrong", "192.0.2.1", "10.0.0.1").await, 401);
     }
     assert_eq!(guess("secret-code", "192.0.2.1", "10.0.0.1").await, 429, "but not for guessing");
+}
+
+#[tokio::test]
+async fn wrong_codes_do_not_stop_others_at_a_shared_address() {
+    let (url, _pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let client = reqwest::Client::new();
+    let guess = |code: &str, real_ip: &str| {
+        let req = client.post(format!("{}/api/code", server.base)).header("x-real-ip", real_ip).json(&json!({ "code": code }));
+        async move { req.send().await.unwrap().status().as_u16() }
+    };
+    // Cloudflare's own address.
+    for _ in 0..20 {
+        assert_eq!(guess("wrong", "2606:4700:3030::ac43:a2a1").await, 401);
+    }
+    assert_eq!(guess("secret-code", "2606:4700:3030::ac43:a2a1").await, 200);
+
+    // More right codes at once than wrong ones are allowed, with one wrong code left.
+    for _ in 0..9 {
+        assert_eq!(guess("wrong", "198.51.100.1").await, 401);
+    }
+    let mut right = tokio::task::JoinSet::new();
+    for _ in 0..30 {
+        right.spawn(guess("secret-code", "198.51.100.1"));
+    }
+    assert_eq!(right.join_all().await, [200; 30]);
 }

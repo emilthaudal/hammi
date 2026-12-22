@@ -6,6 +6,7 @@ import type { Household, PetView } from "../types";
 import { HowToPlay } from "./HowToPlay";
 import { Invite } from "./Invite";
 import { NameField } from "./NameField";
+import { Sheet } from "./Sheet";
 
 type Props = {
   session: Session;
@@ -22,10 +23,13 @@ export function Settings({ session, petName, onRenamed, onLogout, onClose }: Pro
   const [pushError, setPushError] = useState<string | null>(null);
 
   useEffect(() => {
-    pushStatus()
+    pushStatus(session.token)
       .then(setPush)
-      .catch(() => setPush("unsupported"));
-  }, []);
+      .catch(() => {
+        setPush("off");
+        setPushError("Couldn't check notifications for this household. Turn them on to try again.");
+      });
+  }, [session.token]);
 
   useEffect(() => {
     api
@@ -48,8 +52,7 @@ export function Settings({ session, petName, onRenamed, onLogout, onClose }: Pro
   };
 
   return (
-    <div className="overlay" role="dialog" aria-modal="true" aria-labelledby="settings-title" onClick={onClose}>
-      <section className="card settings" onClick={(e) => e.stopPropagation()}>
+    <Sheet labelledBy="settings-title" className="settings" onClose={onClose}>
         <header>
           <h2 id="settings-title">Settings</h2>
           <button type="button" className="link" onClick={onClose}>
@@ -111,7 +114,6 @@ export function Settings({ session, petName, onRenamed, onLogout, onClose }: Pro
             Log out
           </button>
         </div>
-      </section>
-    </div>
+    </Sheet>
   );
 }

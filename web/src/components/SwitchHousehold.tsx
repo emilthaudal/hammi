@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api, codeError, UnauthorizedError } from "../api";
 import type { Session } from "../storage";
 import type { Household } from "../types";
+import { Sheet } from "./Sheet";
 
 type Props = { session: Session; invite: string; onStay: () => void; onSwitch: () => void; onLogout: () => void };
 
@@ -33,8 +34,7 @@ export function SwitchHousehold({ session, invite, onStay, onSwitch, onLogout }:
 
   if (!homes && !error) return null;
   return (
-    <div className="overlay" role="dialog" aria-modal="true" aria-labelledby="switch-title">
-      <section className="card dialog">
+    <Sheet labelledBy="switch-title" className="dialog" onClose={onStay}>
         <h2 id="switch-title">{homes ? `Move to ${homes.invited.name}?` : "This invite didn't open"}</h2>
         {homes ? (
           <>
@@ -59,7 +59,6 @@ export function SwitchHousehold({ session, invite, onStay, onSwitch, onLogout }:
             </button>
           </>
         )}
-      </section>
-    </div>
+    </Sheet>
   );
 }
