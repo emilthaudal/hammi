@@ -102,7 +102,7 @@ struct Celebration {
 
 async fn view(w: &mut World, member_id: i64) -> ApiResult<PetView> {
     let gift_available = w.pet.stage != Stage::Egg && !w.gift_claimed(member_id).await?;
-    let events = w.recent_events(30).await?;
+    let events = w.recent_events().await?;
     let (p, now) = (&w.pet, w.now);
     Ok(PetView {
         wish: p.wish.map(|w| w.kind),

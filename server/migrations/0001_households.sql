@@ -65,4 +65,3 @@ CREATE TABLE push_subs (
     auth TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX push_subs_by_household ON push_subs (household_id);

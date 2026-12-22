@@ -58,7 +58,7 @@ fn repeat_count(existing: &str, text: &str) -> Option<u32> {
 /// A household's pet, locked and brought up to `now`. Nothing is saved until `commit`.
 pub struct World {
     pub tx: Transaction<'static, Postgres>,
-    pub household_id: i64,
+    household_id: i64,
     pet_id: i64,
     pub now: DateTime<Utc>,
     pub tz: Tz,
@@ -168,10 +168,9 @@ impl World {
         self.add_event(self.now, who, text).await
     }
 
-    pub async fn recent_events(&mut self, limit: i64) -> Result<Vec<Event>> {
-        Ok(sqlx::query_as("SELECT at, who, text FROM events WHERE pet_id = $1 ORDER BY id DESC LIMIT $2")
+    pub async fn recent_events(&mut self) -> Result<Vec<Event>> {
+        Ok(sqlx::query_as("SELECT at, who, text FROM events WHERE pet_id = $1 ORDER BY id DESC LIMIT 30")
             .bind(self.pet_id)
-            .bind(limit)
             .fetch_all(&mut *self.tx)
             .await?)
     }
