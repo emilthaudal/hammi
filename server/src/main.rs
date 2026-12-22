@@ -5,6 +5,7 @@ mod gifts;
 mod notify;
 mod push;
 mod setup;
+mod web;
 
 use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
@@ -14,8 +15,6 @@ use chrono::{DateTime, Duration, Utc};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use sqlx::Connection;
 use tokio::time::timeout;
-use tower_http::services::{ServeDir, ServeFile};
-use tower_http::trace::TraceLayer;
 
 use db::World;
 use notify::Note;
@@ -84,8 +83,7 @@ async fn main() -> Result<()> {
     tokio::spawn(ticker(state.clone()));
 
     let static_dir = env_or("STATIC_DIR", "../web/dist");
-    let spa = ServeDir::new(&static_dir).fallback(ServeFile::new(format!("{static_dir}/index.html")));
-    let app = api::router(state).fallback_service(spa).layer(TraceLayer::new_for_http());
+    let app = web::app(state, &static_dir);
 
     let addr = format!("0.0.0.0:{}", env_or("PORT", "8080"));
     tracing::info!("listening on {addr}");

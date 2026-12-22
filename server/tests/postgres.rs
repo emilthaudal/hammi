@@ -722,3 +722,32 @@ async fn health_needs_postgres() {
     let res = reqwest::get(format!("{}/api/health", server.base)).await.unwrap();
     assert_eq!(res.status(), 503);
 }
+
+#[tokio::test]
+async fn static_files_are_cached_by_kind_and_never_faked() {
+    let (url, _) = database().await;
+    let web = tempfile::tempdir().unwrap();
+    std::fs::create_dir(web.path().join("assets")).unwrap();
+    std::fs::write(web.path().join("index.html"), "<!doctype html>").unwrap();
+    std::fs::write(web.path().join("sw.js"), "// sw").unwrap();
+    std::fs::write(web.path().join("assets/index-abc.js"), "x".repeat(5000)).unwrap();
+    let server = Server::start(&url, &[("STATIC_DIR", web.path().to_str().unwrap())]).await;
+    let get = async |path: &str| {
+        let req = reqwest::Client::new().get(format!("{}{path}", server.base)).header("accept-encoding", "gzip");
+        let res = req.send().await.unwrap();
+        let header = |name: &str| res.headers().get(name).map_or("", |v| v.to_str().unwrap()).to_string();
+        assert_eq!(header("x-content-type-options"), "nosniff", "{path}");
+        assert_eq!(header("referrer-policy"), "no-referrer", "{path}");
+        assert!(header("content-security-policy").contains("frame-ancestors 'none'"), "{path}");
+        (res.status().as_u16(), header("cache-control"), header("content-encoding"))
+    };
+    let answer = |status: u16, cache: &str, encoding: &str| (status, cache.to_string(), encoding.to_string());
+
+    assert_eq!(get("/assets/index-abc.js").await, answer(200, "public, max-age=31536000, immutable", "gzip"));
+    assert_eq!(get("/assets/gone.js").await, answer(404, "no-cache", ""));
+    for path in ["/", "/index.html", "/sw.js", "/somewhere/else"] {
+        assert_eq!(get(path).await, answer(200, "no-cache", ""), "{path}");
+    }
+    assert_eq!(get("/api/health").await, answer(200, "", ""));
+    server.stop().await;
+}
