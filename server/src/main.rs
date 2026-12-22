@@ -4,26 +4,27 @@ mod game;
 mod gifts;
 mod notify;
 mod push;
+mod setup;
 
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
-use chrono_tz::Tz;
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use sqlx::Connection;
+use tokio::time::timeout;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
-use db::Db;
-use game::{Ctx, Happening, Pet, SpecialDay};
-use notify::{Note, NotifyState};
+use db::World;
+use notify::Note;
 use push::{Delivery, Pusher};
 
-pub struct Config {
-    pub passcode: String,
-    pub tz: Tz,
-    pub special_days: Vec<SpecialDay>,
-}
+/// How long to keep trying to reach Postgres at startup.
+const CONNECT_PATIENCE: StdDuration = StdDuration::from_secs(180);
+/// How long the ticker waits for Postgres before it gives up on one household.
+const TICK_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 
 /// Wall clock, optionally sped up for local testing with HAMMI_SPEED.
 pub struct Clock {
@@ -39,43 +40,9 @@ impl Clock {
     }
 }
 
-pub struct World {
-    pub db: Db,
-    pub pet: Pet,
-    pub notify: NotifyState,
-}
-
-impl World {
-    /// Bring the pet up to `now`, log what happened and persist.
-    pub fn advance(&mut self, now: DateTime<Utc>, config: &Config) -> Result<()> {
-        let mut ctx = Ctx { tz: config.tz, special_days: &config.special_days, roll: &mut || rand::random::<f64>() };
-        let happenings = self.pet.tick(now, &mut ctx);
-        let name = self.pet.name.clone();
-        for h in &happenings {
-            let text = match h {
-                Happening::Hatched => format!("{name} hatched!"),
-                Happening::Grew(game::Stage::Adult) => match self.pet.form {
-                    Some(form) => format!("{name} grew up into a {} hamster!", serde_json::to_value(form)?.as_str().unwrap_or("")),
-                    None => format!("{name} grew up!"),
-                },
-                Happening::Grew(_) => format!("{name} grew up a little!"),
-                Happening::FellAsleep => format!("{name} fell asleep"),
-                Happening::WokeUp => format!("{name} woke up"),
-                Happening::Birthday(weeks) => game::birthday_text(&name, *weeks),
-                Happening::SpecialDay(text) => text.clone(),
-                Happening::Pooped | Happening::Wished(_) => continue,
-            };
-            self.db.add_event(self.pet.last_tick, &name, &text)?;
-        }
-        self.notify.record(&self.pet, &happenings);
-        self.db.save_world(&self.pet, &self.notify)
-    }
-}
-
 pub struct AppState {
-    pub world: Mutex<World>,
+    pub pool: PgPool,
     pub clock: Clock,
-    pub config: Config,
     pub pusher: Option<Pusher>,
 }
 
@@ -92,28 +59,16 @@ async fn main() -> Result<()> {
     }
     tracing_subscriber::fmt().init();
 
-    let config = Config {
-        passcode: std::env::var("HAMMI_PASSCODE").context("HAMMI_PASSCODE must be set")?,
-        tz: env_or("HAMMI_TZ", "Europe/Copenhagen").parse().map_err(|e| anyhow::anyhow!("HAMMI_TZ: {e}"))?,
-        special_days: SpecialDay::parse_list(&env_or("HAMMI_CELEBRATE", "")),
-    };
-    tracing::info!("{} special day(s) configured", config.special_days.len());
     let clock = Clock {
         started_real: Instant::now(),
         started_at: Utc::now(),
         speed: env_or("HAMMI_SPEED", "1").parse().context("HAMMI_SPEED must be a number")?,
     };
 
-    let db = Db::open(&env_or("DATABASE_PATH", "hammi.db"))?;
-    let (pet, notify) = match db.load_world()? {
-        Some(w) => w,
-        None => {
-            tracing::info!("no pet yet, laying a new egg");
-            (Pet::new(clock.now()), NotifyState::default())
-        }
-    };
-    let mut world = World { db, pet, notify };
-    world.advance(clock.now(), &config)?;
+    let database_url = std::env::var("DATABASE_URL").context("DATABASE_URL must be set")?;
+    let pool = connect(&database_url).await.context("connecting to Postgres")?;
+    sqlx::migrate!().run(&pool).await?;
+    setup::first_household(&pool, &clock).await.context("first setup failed, nothing was saved")?;
 
     let pusher = match (std::env::var("VAPID_PRIVATE_KEY"), std::env::var("VAPID_PUBLIC_KEY")) {
         (Ok(private), Ok(public)) => {
@@ -125,7 +80,7 @@ async fn main() -> Result<()> {
         }
     };
 
-    let state: Shared = Arc::new(AppState { world: Mutex::new(world), clock, config, pusher });
+    let state: Shared = Arc::new(AppState { pool, clock, pusher });
     tokio::spawn(ticker(state.clone()));
 
     let static_dir = env_or("STATIC_DIR", "../web/dist");
@@ -139,47 +94,91 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Once a minute (of game time): advance the pet and send any due notifications.
-async fn ticker(state: Shared) {
-    let period = std::time::Duration::from_secs_f64((60.0 / state.clock.speed).max(0.05));
-    let mut interval = tokio::time::interval(period);
+/// Connect to Postgres, waiting out a short outage.
+async fn connect(database_url: &str) -> Result<PgPool> {
+    let options = database_url.parse::<PgConnectOptions>()?.options([
+        // Give up on a stuck lock instead of queueing behind it forever.
+        ("lock_timeout", "10s"),
+        // Let go of a pet's lock when the connection that holds it is lost without Postgres noticing.
+        ("idle_in_transaction_session_timeout", "30s"),
+    ]);
+    // sqlx pings a connection before taking it back, without a time limit: a dead one would use up its place for good.
+    let pool_options = PgPoolOptions::new().acquire_timeout(StdDuration::from_secs(5)).after_release(|conn, _| {
+        Box::pin(async move {
+            timeout(StdDuration::from_secs(5), conn.ping()).await.map_err(|_| sqlx::Error::PoolTimedOut)??;
+            Ok(true)
+        })
+    });
+    let started = Instant::now();
     loop {
-        interval.tick().await;
-        let due = {
-            let mut w = state.world.lock().unwrap();
-            let now = state.clock.now();
-            if let Err(e) = w.advance(now, &state.config) {
-                tracing::error!("tick failed: {e:#}");
-                continue;
+        match pool_options.clone().connect_with(options.clone()).await {
+            Ok(pool) => return Ok(pool),
+            Err(e) if started.elapsed() < CONNECT_PATIENCE => {
+                tracing::warn!("can't reach Postgres yet, trying again: {e}");
+                tokio::time::sleep(StdDuration::from_secs(2)).await;
             }
-            let World { pet, notify, db } = &mut *w;
-            let notes = notify.due(pet, now, state.config.tz);
-            if !notes.is_empty()
-                && let Err(e) = db.save_world(pet, notify)
-            {
-                tracing::error!("saving notify state failed: {e:#}");
-            }
-            notes
-        };
-        if !due.is_empty() {
-            send_all(&state, &due).await;
+            Err(e) => return Err(e.into()),
         }
     }
 }
 
-async fn send_all(state: &Shared, notes: &[Note]) {
+/// Once a minute (of game time): advance every household's pet and send any due notifications.
+async fn ticker(state: Shared) {
+    let period = StdDuration::from_secs_f64((60.0 / state.clock.speed).max(0.05));
+    let mut interval = tokio::time::interval(period);
+    loop {
+        interval.tick().await;
+        let list = sqlx::query_scalar("SELECT id FROM households ORDER BY id").fetch_all(&state.pool);
+        let households: Vec<i64> = match timeout(TICK_TIMEOUT, list).await {
+            Ok(Ok(ids)) => ids,
+            Ok(Err(e)) => {
+                tracing::error!("listing households failed: {e:#}");
+                continue;
+            }
+            Err(_) => {
+                tracing::error!("listing households timed out");
+                continue;
+            }
+        };
+        for id in households {
+            // In a task of its own, so that even a panic only affects this household.
+            let mut task = tokio::spawn(tick(state.clone(), id));
+            match timeout(TICK_TIMEOUT, &mut task).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(e))) => tracing::error!("tick failed for household {id}: {e:#}"),
+                Ok(Err(e)) => tracing::error!("tick failed for household {id}: {e}"),
+                Err(_) => {
+                    task.abort();
+                    tracing::error!("tick timed out for household {id}");
+                }
+            }
+        }
+    }
+}
+
+async fn tick(state: Shared, household_id: i64) -> Result<()> {
+    let mut w = World::open(&state.pool, &state.clock, household_id).await?;
+    let notes = w.notify.due(&w.pet, w.now, w.tz);
+    // Commit what is about to be sent before sending it, so another server never sends it too.
+    w.commit().await?;
+    if !notes.is_empty() {
+        tokio::spawn(async move { send_all(&state, household_id, &notes).await });
+    }
+    Ok(())
+}
+
+async fn send_all(state: &Shared, household_id: i64, notes: &[Note]) {
     let Some(pusher) = &state.pusher else { return };
-    let subs = state.world.lock().unwrap().db.push_subs();
-    let subs = match subs {
+    let subs = match db::push_subs(&state.pool, household_id).await {
         Ok(s) => s,
         Err(e) => return tracing::error!("loading push subscriptions failed: {e:#}"),
     };
     for note in notes {
         for sub in &subs {
             match pusher.send(sub, note).await {
-                Ok(Delivery::Sent) => tracing::info!("pushed: {}", note.body),
+                Ok(Delivery::Sent) => tracing::info!("pushed to household {household_id}"),
                 Ok(Delivery::Gone) => {
-                    let _ = state.world.lock().unwrap().db.delete_push_sub(&sub.endpoint);
+                    let _ = db::delete_push_sub(&state.pool, household_id, &sub.endpoint).await;
                 }
                 Err(e) => tracing::warn!("push failed: {e:#}"),
             }

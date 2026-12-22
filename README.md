@@ -9,9 +9,13 @@ Game rules, API and configuration are in [docs/DESIGN.md](docs/DESIGN.md).
 ## Run locally
 
 ```sh
+# a throwaway Postgres, also used by the tests
+docker run -d --name hammi-test-pg -p 55432:5432 -e POSTGRES_PASSWORD=hammi postgres:18
+
 # terminal 1: the server, with time running 60x faster
 cd server
-HAMMI_PASSCODE=hammi HAMMI_SPEED=60 cargo run
+# (the empty LEGACY_SQLITE_PATH means: no old pet to import, start with a new egg)
+DATABASE_URL=postgres://postgres:hammi@localhost:55432/postgres LEGACY_SQLITE_PATH= HAMMI_PASSCODE=hammi HAMMI_SPEED=60 cargo run
 
 # terminal 2: the web app with hot reload, proxying /api to :8080
 cd web
@@ -23,12 +27,14 @@ Log in with passcode `hammi` and any name.
 
 Push notifications need VAPID keys: run `cargo run -- gen-vapid` in `server/` and export the two printed variables before starting the server. Browsers only allow push on `localhost` or HTTPS.
 
+Run the tests with `cargo test` in `server/`. They create their own databases in the Postgres above; set `TEST_DATABASE_URL` to use another one.
+
 ## Deploy (Railway)
 
 One service built from the root `Dockerfile`:
 
-1. Add a volume mounted at `/data` (the SQLite database lives there).
+1. Add a Postgres database to the project and set `DATABASE_URL` on the service to it.
 2. Set `HAMMI_PASSCODE`, `VAPID_PRIVATE_KEY`, `VAPID_PUBLIC_KEY` and `VAPID_SUBJECT` (`mailto:you@example.com`).
 3. Generate a domain and open it on your phone, then use **Add to Home Screen** (iOS needs this for notifications).
 
-Keep it to one replica; the server holds the game in memory.
+On its first start the server fills an empty Postgres. The image looks for the old SQLite database at `/data/hammi-v2.db` and refuses to start if it isn't there, so an existing pet is never replaced by a new egg. It also refuses a database whose `-wal` file is missing, or whose pet was last saved more than an hour ago; the error says how to import such a pet anyway. For a new installation without an old pet, set `LEGACY_SQLITE_PATH` to an empty value.

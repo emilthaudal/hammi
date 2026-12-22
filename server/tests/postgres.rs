@@ -1,0 +1,724 @@
+//! Runs the real server binary against a real Postgres. Each test gets its own database.
+//! Start one with: docker run -d --name hammi-test-pg -p 55432:5432 -e POSTGRES_PASSWORD=hammi postgres:18
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, NaiveDate, Timelike, Utc};
+use reqwest::StatusCode;
+use rusqlite::params;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use tempfile::TempDir;
+use tokio::process::{Child, Command};
+
+/// A fresh, empty database: (url, pool).
+async fn database() -> (String, PgPool) {
+    let base = std::env::var("TEST_DATABASE_URL").unwrap_or("postgres://postgres:hammi@localhost:55432/postgres".into());
+    let admin = PgPool::connect(&base).await.expect("the test Postgres must be running, see the top of this file");
+    let name = format!("hammi_test_{:x}", rand::random::<u64>());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&admin).await.unwrap();
+    let url = format!("{}/{name}", base.rsplit_once('/').unwrap().0);
+    let pool = PgPool::connect(&url).await.unwrap();
+    (url, pool)
+}
+
+/// A time zone where it is around noon now, so pets are awake and pushes are allowed.
+fn noon_tz() -> String {
+    format!("Etc/GMT{:+}", Utc::now().hour() as i32 - 12)
+}
+
+struct Server {
+    child: Child,
+    base: String,
+    log: PathBuf,
+    _dir: TempDir,
+}
+
+impl Server {
+    fn spawn(database_url: &str, env: &[(&str, &str)]) -> Server {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hammi-server"));
+        command.env_clear();
+        if !env.iter().any(|(key, _)| *key == "DATABASE_PATH") {
+            command.env("LEGACY_SQLITE_PATH", "");
+        }
+        let child = command
+            .env("DATABASE_URL", database_url)
+            .env("PORT", port.to_string())
+            .env("HAMMI_PASSCODE", "secret-code")
+            .env("HAMMI_TZ", noon_tz())
+            .envs(env.iter().copied())
+            .stdout(std::fs::File::create(&log).unwrap())
+            .stderr(Stdio::from(std::fs::File::options().append(true).open(&log).unwrap()))
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        Server { child, base: format!("http://127.0.0.1:{port}"), log, _dir: dir }
+    }
+
+    async fn start(database_url: &str, env: &[(&str, &str)]) -> Server {
+        let mut server = Server::spawn(database_url, env);
+        for _ in 0..100 {
+            if let Ok(res) = reqwest::get(format!("{}/api/health", server.base)).await
+                && res.status() == 200
+            {
+                return server;
+            }
+            if server.child.try_wait().unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("server didn't start:\n{}", server.log());
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap()
+    }
+
+    /// Wait for a server that refuses to start, and return its log.
+    async fn refused(mut self) -> String {
+        let exit = tokio::time::timeout(Duration::from_secs(20), self.child.wait()).await;
+        let log = self.log();
+        assert!(!exit.unwrap_or_else(|_| panic!("still running:\n{log}")).unwrap().success(), "{log}");
+        assert!(log.contains("nothing was saved") && !log.contains("listening"), "{log}");
+        log
+    }
+
+    async fn stop(mut self) {
+        self.child.kill().await.unwrap();
+    }
+
+    async fn post(&self, token: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        let req = reqwest::Client::new().post(format!("{}/api/{path}", self.base)).bearer_auth(token).json(&body);
+        let res = req.send().await.unwrap();
+        (res.status(), res.json().await.unwrap_or_default())
+    }
+
+    async fn get(&self, token: &str, path: &str) -> Value {
+        let req = reqwest::Client::new().get(format!("{}/api/{path}", self.base)).bearer_auth(token);
+        req.send().await.unwrap().error_for_status().unwrap().json().await.unwrap()
+    }
+
+    async fn login(&self, passcode: &str, name: &str) -> String {
+        let (status, body) = self.post("", "login", json!({ "passcode": passcode, "name": name })).await;
+        assert_eq!(status, 200);
+        body["token"].as_str().unwrap().to_string()
+    }
+}
+
+/// A grown-up, awake pet that is up to date until `last_tick`.
+fn adult(last_tick: DateTime<Utc>) -> Value {
+    json!({
+        "name": "Nibbles", "created_at": "2026-05-01T08:00:00.123456789Z", "egg_found_at": "2026-05-01T09:00:00Z",
+        "hatched_at": Utc::now() - chrono::Duration::hours(24 * 20 + 1), "stage": "adult", "form": "fluffy",
+        "fullness": 81.30000000000001, "fun": 64.12345678901234, "energy": 90.0, "poops": 1, "poops_due": [],
+        "asleep": false, "napping": false, "lights_off": false,
+        "care": { "meals": 12, "snacks": 7, "plays": 9, "cleans": 31, "pets": 22 },
+        "last_counted_pet": "2026-05-20T10:00:00Z", "last_tick": last_tick, "wish": null, "birthdays": 2,
+        "last_local_date": last_tick.date_naive(), "recent_snacks": [], "last_counted_snack": null,
+        "cuddle_window": ["2026-05-20T10:00:00Z", 2], "favourite_food": "strawberry", "favourite_known": true,
+        "groggy_since": null
+    })
+}
+
+fn time(s: &str) -> DateTime<Utc> {
+    s.parse().unwrap()
+}
+
+const SESSIONS: [(&str, &str, &str); 3] = [
+    ("token-of-emil", "Emil", "2026-05-01T09:00:00.111222333Z"),
+    ("token-of-other-emil", "emil", "2026-05-02T09:00:00Z"),
+    ("second-token-of-emil", "Emil", "2026-05-03T09:00:00Z"),
+];
+const EVENTS: [(&str, &str, &str); 5] = [
+    ("2026-05-01T09:00:00.111222333Z", "Emil", "Emil found a little egg 🥚"),
+    ("2026-05-01T09:05:00Z", "Hammi", "Hammi hatched!"),
+    ("2026-05-20T10:00:00.5Z", "emil", "emil cuddled Nibbles (×3)"),
+    // Older than the line before it: order comes from the id, not the time.
+    ("2026-05-20T09:59:00Z", "Emil", "Emil found out Nibbles's favourite food is strawberries!"),
+    ("2026-05-20T10:01:00Z", "Emil", "Emil gave Nibbles a strawberry (×2)"),
+];
+const GIFTS: [(&str, &str, &str); 3] =
+    [("Emil", "2026-05-02", "acorn"), ("emil", "2026-05-02", "acorn"), ("Emil", "2026-05-03", "crown")];
+/// Søren has no session left, only a treasure.
+const TREASURES: [(&str, i32, &str, &str); 2] =
+    [("acorn", 2, "Emil", "2026-05-02T10:00:00Z"), ("crown", 1, "Søren", "2026-05-03T10:00:00Z")];
+const PUSH_SUBS: [(&str, &str, &str, &str); 2] = [
+    ("https://push.example/one", "p256dh-one", "auth-one", "2026-05-02T10:00:00Z"),
+    ("https://push.example/two", "p256dh-two", "auth-two", "2026-05-03T10:00:00Z"),
+];
+
+/// A database as the SQLite version of the server left it: everything but the empty tables is still in the WAL.
+fn legacy_sqlite(dir: &Path, pet: &Value, notify: &Value) -> PathBuf {
+    let live = dir.join("live.db");
+    let db = rusqlite::Connection::open(&live).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA wal_autocheckpoint = 0;
+         CREATE TABLE world (id INTEGER PRIMARY KEY CHECK (id = 1), pet TEXT NOT NULL, notify TEXT NOT NULL);
+         CREATE TABLE sessions (token TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL);
+         CREATE TABLE push_subs (endpoint TEXT PRIMARY KEY, p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at TEXT NOT NULL);
+         CREATE TABLE gifts (player TEXT NOT NULL, day TEXT NOT NULL, item TEXT NOT NULL, PRIMARY KEY (player, day));
+         CREATE TABLE treasures (item TEXT PRIMARY KEY, count INTEGER NOT NULL, first_found_by TEXT NOT NULL,
+             first_found_at TEXT NOT NULL);
+         CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, who TEXT NOT NULL, text TEXT NOT NULL);
+         PRAGMA wal_checkpoint(TRUNCATE);",
+    )
+    .unwrap();
+    db.execute("INSERT INTO world VALUES (1, ?1, ?2)", params![pet.to_string(), notify.to_string()]).unwrap();
+    for (token, name, at) in SESSIONS {
+        db.execute("INSERT INTO sessions VALUES (?1, ?2, ?3)", params![token, name, time(at)]).unwrap();
+    }
+    for (at, who, text) in EVENTS {
+        db.execute("INSERT INTO events (at, who, text) VALUES (?1, ?2, ?3)", params![time(at), who, text]).unwrap();
+    }
+    for (player, day, item) in GIFTS {
+        db.execute("INSERT INTO gifts VALUES (?1, ?2, ?3)", params![player, day, item]).unwrap();
+    }
+    for (item, count, by, at) in TREASURES {
+        db.execute("INSERT INTO treasures VALUES (?1, ?2, ?3, ?4)", params![item, count, by, time(at)]).unwrap();
+    }
+    for (endpoint, p256dh, auth, at) in PUSH_SUBS {
+        db.execute("INSERT INTO push_subs VALUES (?1, ?2, ?3, ?4)", params![endpoint, p256dh, auth, time(at)]).unwrap();
+    }
+    // Copied while open, because closing the last connection would empty the WAL.
+    let path = dir.join("hammi.db");
+    for suffix in ["", "-wal", "-shm"] {
+        std::fs::copy(format!("{}{suffix}", live.display()), format!("{}{suffix}", path.display())).unwrap();
+    }
+    path
+}
+
+/// The legacy files' names and contents.
+fn snapshot(path: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .filter(|f| f.to_str().unwrap().starts_with(path.to_str().unwrap()))
+        .map(|f| (f.clone(), std::fs::read(f).unwrap()))
+        .collect();
+    files.sort();
+    files
+}
+
+/// Postgres keeps microseconds.
+fn micros(s: &str) -> DateTime<Utc> {
+    DateTime::from_timestamp_micros(time(s).timestamp_micros()).unwrap()
+}
+
+#[tokio::test]
+async fn imports_everything_from_sqlite_once() {
+    let (url, pg) = database().await;
+    let dir = tempfile::tempdir().unwrap();
+    // A little ahead, so the running server leaves the pet exactly as imported.
+    let pet = adult(Utc::now() + chrono::Duration::minutes(4));
+    let notify = json!({
+        "last_sent": "2026-05-20T08:00:00Z", "last_by_kind": { "hungry": "2026-05-20T08:00:00Z" }, "pending": []
+    });
+    let path = legacy_sqlite(dir.path(), &pet, &notify);
+    let before = snapshot(&path);
+    assert_eq!(before.len(), 3);
+    let env = [
+        ("DATABASE_PATH", path.to_str().unwrap()),
+        ("HAMMI_CELEBRATE", "05-21|Happy secret day! 💐"),
+        ("HAMMI_TZ", &noon_tz()),
+    ];
+
+    // Two servers starting at once still import only once.
+    let (server, other) = tokio::join!(Server::start(&url, &env), Server::start(&url, &env));
+    assert!(snapshot(&path) == before, "the original files are untouched");
+
+    let (code, tz, special_days): (String, String, Value) =
+        sqlx::query_as("SELECT code, tz, special_days FROM households").fetch_one(&pg).await.unwrap();
+    assert_eq!((code.as_str(), tz), ("secret-code", noon_tz()));
+    assert_eq!(special_days, json!([{ "month": 5, "day": 21, "text": "Happy secret day! 💐" }]));
+
+    let imported: (Value, Value) = sqlx::query_as("SELECT pet, notify FROM pets").fetch_one(&pg).await.unwrap();
+    assert_eq!(imported, (pet, notify));
+
+    let members: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM members ORDER BY name COLLATE \"C\"").fetch_all(&pg).await.unwrap();
+    assert_eq!(members, ["Emil", "Søren", "emil"]);
+
+    let events: Vec<(DateTime<Utc>, String, String)> =
+        sqlx::query_as("SELECT at, who, text FROM events ORDER BY id").fetch_all(&pg).await.unwrap();
+    assert_eq!(events, EVENTS.map(|(at, who, text)| (micros(at), who.into(), text.into())));
+
+    let sessions: Vec<(Vec<u8>, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT token_hash, name, s.created_at FROM sessions s JOIN members m ON m.id = member_id ORDER BY s.created_at",
+    )
+    .fetch_all(&pg)
+    .await
+    .unwrap();
+    assert_eq!(sessions, SESSIONS.map(|(token, name, at)| (Sha256::digest(token).to_vec(), name.into(), micros(at))));
+
+    let gifts: Vec<(String, NaiveDate, String)> = sqlx::query_as(
+        "SELECT name, day, item FROM gifts JOIN members m ON m.id = member_id ORDER BY day, name COLLATE \"C\"",
+    )
+    .fetch_all(&pg)
+    .await
+    .unwrap();
+    assert_eq!(gifts, GIFTS.map(|(player, day, item)| (player.into(), day.parse().unwrap(), item.into())));
+
+    let treasures: Vec<(String, i32, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT item, count, name, first_found_at FROM treasures JOIN members m ON m.id = first_found_by ORDER BY item",
+    )
+    .fetch_all(&pg)
+    .await
+    .unwrap();
+    assert_eq!(treasures, TREASURES.map(|(item, count, by, at)| (item.into(), count, by.into(), micros(at))));
+
+    let subs: Vec<(String, String, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT endpoint, p256dh, auth, created_at FROM push_subs WHERE member_id IS NULL ORDER BY endpoint",
+    )
+    .fetch_all(&pg)
+    .await
+    .unwrap();
+    assert_eq!(subs, PUSH_SUBS.map(|(endpoint, p256dh, auth, at)| (endpoint.into(), p256dh.into(), auth.into(), micros(at))));
+
+    let log = server.log() + &other.log();
+    other.stop().await;
+    assert_eq!(log.matches("imported the pet").count(), 1);
+    assert!(log.contains("3 member(s), 5 event(s), 3 session(s), 3 gift(s), 2 treasure(s), 2 push subscription(s), 1 special day(s)"));
+    let wal_bytes = before.iter().find(|(f, _)| f.to_str().unwrap().ends_with("-wal")).unwrap().1.len();
+    assert!(log.contains(&format!("last_tick {}, WAL {wal_bytes} bytes", imported.0["last_tick"].as_str().unwrap())));
+    for secret in ["secret", "Emil", "emil", "Søren", "Nibbles", "push.example", "token-of"] {
+        assert!(!log.contains(secret), "{secret} is in the log:\n{log}");
+    }
+
+    // The old tokens still work, and "Emil" and "emil" are still two people.
+    for (token, name, _) in SESSIONS {
+        assert_eq!(server.get(token, "state").await["favouriteFood"], "strawberry");
+        server.post(token, "action", json!({ "type": "lights" })).await;
+        server.post(token, "rename", json!({ "name": format!("Pet of {name}") })).await;
+    }
+    let state = server.get("token-of-emil", "state").await;
+    assert_eq!(state["events"][0]["text"], "Emil renamed Pet of emil to Pet of Emil");
+
+    // Starting again leaves it alone, even when the old file is gone.
+    server.stop().await;
+    std::fs::remove_file(&path).unwrap();
+    let server = Server::start(&url, &env).await;
+    assert_eq!(server.get("token-of-emil", "state").await["name"], "Pet of Emil");
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM households), (SELECT count(*) FROM pets), (SELECT count(*) FROM sessions)",
+    )
+    .fetch_one(&pg)
+    .await
+    .unwrap();
+    assert_eq!(counts, (1, 1, 3));
+}
+
+#[tokio::test]
+async fn a_bad_legacy_file_stops_the_server_and_leaves_postgres_empty() {
+    fn break_with(sql: &'static str) -> impl Fn(&Path) {
+        // Out of WAL mode, because closing the file removes the WAL.
+        move |path| {
+            let db = rusqlite::Connection::open(path).unwrap();
+            db.execute_batch(sql).unwrap();
+            db.execute_batch("PRAGMA journal_mode = DELETE").unwrap();
+        }
+    }
+    type Break = Box<dyn Fn(&Path)>;
+    let cases: Vec<(&str, &str, Break)> = vec![
+        ("missing", "copying", Box::new(|path| std::fs::remove_file(path).unwrap())),
+        ("empty", "reading the pet", Box::new(|path| {
+            std::fs::write(path, "").unwrap();
+            std::fs::remove_file(format!("{}-wal", path.display())).unwrap();
+        })),
+        ("not a database", "not a database", Box::new(|path| std::fs::write(path, "not a database".repeat(1000)).unwrap())),
+        ("damaged page", "integrity check", Box::new(|path| {
+            break_with("")(path);
+            let mut bytes = std::fs::read(path).unwrap();
+            let events_text = bytes.windows(14).position(|w| w == b"Hammi hatched!").unwrap();
+            let page = events_text / 4096 * 4096;
+            bytes[page..page + 100].fill(0xff);
+            std::fs::write(path, bytes).unwrap();
+        })),
+        ("no pet", "reading the pet", Box::new(break_with("DELETE FROM world"))),
+        ("unreadable pet", "parsing the pet", Box::new(break_with("UPDATE world SET pet = '{}'"))),
+        ("unreadable last event", "SELECT at, who, text", Box::new(break_with("UPDATE events SET at = 'yesterday' WHERE id = 5"))),
+        ("missing WAL", "-wal is missing", Box::new(|path| std::fs::remove_file(format!("{}-wal", path.display())).unwrap())),
+        // Read fine, but refused by Postgres after most rows are in.
+        ("impossible subscription", "invalid byte sequence", Box::new(break_with("UPDATE push_subs SET auth = char(0)"))),
+    ];
+    for (case, error, break_it) in cases {
+        let (url, pg) = database().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = legacy_sqlite(dir.path(), &adult(Utc::now()), &serde_json::from_str(NO_NOTIFY).unwrap());
+        break_it(&path);
+        let before = snapshot(&path);
+
+        let log = Server::spawn(&url, &[("LEGACY_SQLITE_PATH", path.to_str().unwrap())]).refused().await;
+        assert!(log.contains(error), "{case}:\n{log}");
+        assert!(snapshot(&path) == before, "{case}: the original files are untouched");
+        for table in ["households", "members", "sessions", "pets", "events", "gifts", "treasures", "push_subs"] {
+            let sql = sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}"));
+            let count: i64 = sqlx::query_scalar(sql).fetch_one(&pg).await.unwrap();
+            assert_eq!(count, 0, "{case}: {table}");
+        }
+    }
+}
+
+const NO_NOTIFY: &str = r#"{ "last_sent": null, "last_by_kind": {}, "pending": [] }"#;
+
+async fn pets(pg: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM pets").fetch_one(pg).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_stale_pet_is_only_imported_with_its_exact_last_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let pet = adult(Utc::now() - chrono::Duration::minutes(61));
+    let last_tick = pet["last_tick"].as_str().unwrap();
+    let path = legacy_sqlite(dir.path(), &pet, &serde_json::from_str(NO_NOTIFY).unwrap());
+    let path = ("DATABASE_PATH", path.to_str().unwrap());
+
+    let (url, pg) = database().await;
+    let log = Server::spawn(&url, &[path]).refused().await;
+    assert!(log.contains(&format!("LEGACY_ALLOW_STALE={last_tick}")), "{log}");
+    let other = (Utc::now() - chrono::Duration::minutes(62)).to_rfc3339();
+    Server::spawn(&url, &[path, ("LEGACY_ALLOW_STALE", &other)]).refused().await;
+    assert_eq!(pets(&pg).await, 0);
+    Server::start(&url, &[path, ("LEGACY_ALLOW_STALE", last_tick)]).await.stop().await;
+    assert_eq!(pets(&pg).await, 1);
+
+    // After that release, the same file and an empty Postgres.
+    let (url, pg) = database().await;
+    Server::spawn(&url, &[path]).refused().await;
+    assert_eq!(pets(&pg).await, 0);
+
+    let dir = tempfile::tempdir().unwrap();
+    let pet = adult(Utc::now() + chrono::Duration::hours(1));
+    let path = legacy_sqlite(dir.path(), &pet, &serde_json::from_str(NO_NOTIFY).unwrap());
+    let log = Server::spawn(&url, &[("DATABASE_PATH", path.to_str().unwrap())]).refused().await;
+    assert!(log.contains("not its latest state"), "a pet from the future:\n{log}");
+}
+
+#[tokio::test]
+async fn a_damaged_wal_does_not_bring_back_an_older_pet() {
+    let dir = tempfile::tempdir().unwrap();
+    // Three hours old in the main file, current in the WAL.
+    let old = adult(Utc::now() - chrono::Duration::hours(3));
+    let path = legacy_sqlite(dir.path(), &old, &serde_json::from_str(NO_NOTIFY).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    db.execute("UPDATE world SET pet = ?1", [adult(Utc::now()).to_string()]).unwrap();
+
+    type Damage = fn(&mut Vec<u8>);
+    let cases: [(&str, Damage); 4] = [
+        ("intact", |_| {}),
+        ("truncated", |wal| wal.truncate(wal.len() - 1)),
+        ("empty", |wal| wal.clear()),
+        ("bit flipped", |wal| *wal.last_mut().unwrap() ^= 1),
+    ];
+    for (case, damage) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("hammi.db");
+        std::fs::copy(&path, &copy).unwrap();
+        let mut wal = std::fs::read(format!("{}-wal", path.display())).unwrap();
+        damage(&mut wal);
+        std::fs::write(format!("{}-wal", copy.display()), wal).unwrap();
+
+        let (url, pg) = database().await;
+        let env = [("DATABASE_PATH", copy.to_str().unwrap())];
+        if case == "intact" {
+            Server::start(&url, &env).await.stop().await;
+            assert_eq!(pets(&pg).await, 1);
+        } else {
+            let log = Server::spawn(&url, &env).refused().await;
+            assert!(log.contains(old["last_tick"].as_str().unwrap()), "{case}:\n{log}");
+            assert_eq!(pets(&pg).await, 0, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_new_egg_needs_an_explicitly_empty_legacy_path() {
+    let (url, pg) = database().await;
+    let log = Server::spawn(&url, &[("DATABASE_PATH", "")]).refused().await;
+    assert!(log.contains("no old database to import"), "{log}");
+    assert_eq!(pets(&pg).await, 0);
+    Server::start(&url, &[("DATABASE_PATH", ""), ("LEGACY_SQLITE_PATH", "")]).await;
+    assert_eq!(pets(&pg).await, 1);
+}
+
+/// A way to Postgres that can lose connections without closing them.
+struct Proxy {
+    url: String,
+    stall: tokio::sync::watch::Sender<()>,
+    /// Lost connections that the server has not closed yet.
+    lost: Arc<AtomicUsize>,
+}
+
+impl Proxy {
+    /// Connections are refused until `delay` has passed.
+    fn start(database_url: &str, delay: Duration) -> Proxy {
+        let (user, rest) = database_url.rsplit_once('@').unwrap();
+        let (postgres, name) = rest.split_once('/').unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let proxy = Proxy {
+            url: format!("{user}@127.0.0.1:{port}/{name}"),
+            stall: tokio::sync::watch::Sender::new(()),
+            lost: Arc::default(),
+        };
+        let (postgres, stall, lost) = (postgres.to_string(), proxy.stall.clone(), proxy.lost.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+            loop {
+                let (mut server, _) = listener.accept().await.unwrap();
+                let mut postgres = tokio::net::TcpStream::connect(&postgres).await.unwrap();
+                let (mut stalled, lost) = (stall.subscribe(), lost.clone());
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut server, &mut postgres) => return,
+                        _ = stalled.changed() => {}
+                    }
+                    lost.fetch_add(1, Ordering::SeqCst);
+                    let _ = tokio::io::copy(&mut server, &mut tokio::io::sink()).await;
+                    lost.fetch_sub(1, Ordering::SeqCst);
+                    // Postgres never hears about it.
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        proxy
+    }
+}
+
+#[tokio::test]
+async fn waits_for_postgres_at_startup() {
+    let (url, _pg) = database().await;
+    // Longer than the five seconds that sqlx itself keeps trying.
+    let server = Server::start(&Proxy::start(&url, Duration::from_secs(7)).url, &[]).await;
+    assert!(server.log().contains("can't reach Postgres yet"));
+}
+
+/// Sessions waiting for a lock.
+async fn waiting(pg: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")
+        .fetch_one(pg)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_ticker_survives_a_lost_connection() {
+    let (url, pg) = database().await;
+    Server::start(&url, &[]).await.stop().await;
+    let stuck = add_household(&pg, "a", &adult(Utc::now())).await;
+    let next = add_household(&pg, "b", &adult(Utc::now())).await;
+    let last_tick = async |household: i64| -> String {
+        let sql = "SELECT pet->>'last_tick' FROM pets WHERE household_id = $1";
+        sqlx::query_scalar(sql).bind(household).fetch_one(&pg).await.unwrap()
+    };
+    let before = (last_tick(stuck).await, last_tick(next).await);
+
+    // Lose the connection while the first tick waits for the pet. Postgres then gives it the lock.
+    let proxy = Proxy::start(&url, Duration::ZERO);
+    let mut hold = pg.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM pets WHERE household_id = $1 FOR UPDATE").bind(stuck).execute(&mut *hold).await.unwrap();
+    let server = Server::start(&proxy.url, &[("HAMMI_SPEED", "60")]).await;
+    while waiting(&pg).await < 1 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    proxy.stall.send(()).unwrap();
+    while proxy.lost.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    hold.commit().await.unwrap();
+
+    let recovered = async {
+        while last_tick(next).await == before.1 || last_tick(stuck).await == before.0 || proxy.lost.load(Ordering::SeqCst) > 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let recovered = tokio::time::timeout(Duration::from_secs(60), recovered).await;
+    assert!(recovered.is_ok(), "{} connections still lost:\n{}", proxy.lost.load(Ordering::SeqCst), server.log());
+    assert!(server.log().contains(&format!("tick timed out for household {stuck}")), "{}", server.log());
+}
+
+#[tokio::test]
+async fn control_characters_are_a_bad_request() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    add_household(&pg, "a", &adult(Utc::now())).await;
+    let token = server.login("a", "Emil").await;
+    for bad in ["a\0b", "a\nb"] {
+        assert_eq!(server.post("", "login", json!({ "passcode": bad, "name": "Emil" })).await.0, 400);
+        assert_eq!(server.post("", "login", json!({ "passcode": "a", "name": bad })).await.0, 400);
+        assert_eq!(server.post(&token, "rename", json!({ "name": bad })).await.0, 400);
+    }
+}
+
+/// Add a household with an adult pet.
+async fn add_household(pg: &PgPool, code: &str, pet: &Value) -> i64 {
+    let id = sqlx::query_scalar(
+        "INSERT INTO households (name, code, tz, special_days) VALUES ('Home', $1, $2, '[]') RETURNING id",
+    )
+    .bind(code)
+    .bind(noon_tz())
+    .fetch_one(pg)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO pets (household_id, pet, notify, created_at)
+         VALUES ($1, $2, '{\"last_sent\": null, \"last_by_kind\": {}, \"pending\": []}', now())",
+    )
+    .bind(id)
+    .bind(pet)
+    .execute(pg)
+    .await
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn households_cannot_see_or_change_each_other() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    add_household(&pg, "a", &adult(Utc::now())).await;
+    add_household(&pg, "b", &adult(Utc::now())).await;
+    // The same name in both.
+    let (a, b) = (server.login("a", "Emil").await, server.login("b", "Emil").await);
+    let sub = |auth: &str| json!({ "endpoint": "https://push.example/a", "keys": { "p256dh": "p", "auth": auth } });
+    let sub_owner = async || -> (String, String) {
+        sqlx::query_as("SELECT code, auth FROM push_subs JOIN households h ON h.id = household_id").fetch_one(&pg).await.unwrap()
+    };
+
+    server.post(&a, "rename", json!({ "name": "Ada" })).await;
+    server.post(&a, "action", json!({ "type": "clean" })).await;
+    assert_eq!(server.post(&a, "gift", json!({})).await.0, 200);
+    server.post(&a, "push/subscribe", sub("a")).await;
+
+    let state = server.get(&b, "state").await;
+    assert_eq!((&state["name"], &state["poops"], &state["events"]), (&json!("Nibbles"), &json!(1), &json!([])));
+    assert_eq!(state["giftAvailable"], true);
+    assert_eq!(server.get(&b, "treasures").await["items"], json!([]));
+    server.post(&b, "push/unsubscribe", json!({ "endpoint": "https://push.example/a" })).await;
+    assert_eq!(sub_owner().await, ("a".into(), "a".into()), "b can't remove a's subscription");
+
+    let before = (server.get(&a, "state").await["events"].clone(), server.get(&a, "treasures").await);
+    server.post(&b, "rename", json!({ "name": "Bo" })).await;
+    server.post(&b, "action", json!({ "type": "pet" })).await;
+    assert_eq!(server.post(&b, "gift", json!({})).await.0, 200);
+    let state = server.get(&a, "state").await;
+    assert_eq!((&state["name"], &state["giftAvailable"]), (&json!("Ada"), &json!(false)));
+    assert_eq!((state["events"].clone(), server.get(&a, "treasures").await), before);
+
+    // The device itself logging in to another household does move it.
+    server.post(&b, "push/subscribe", sub("b")).await;
+    assert_eq!(sub_owner().await, ("b".into(), "b".into()));
+}
+
+#[tokio::test]
+async fn concurrent_actions_on_two_servers_all_count() {
+    let (url, pg) = database().await;
+    let servers = [Server::start(&url, &[]).await, Server::start(&url, &[]).await];
+    let household = add_household(&pg, "a", &adult(Utc::now())).await;
+    let token = servers[0].login("a", "Emil").await;
+
+    let mut requests = tokio::task::JoinSet::new();
+    // Eight games is as many as Hammi has energy for.
+    for i in 0..48 {
+        let (path, body) =
+            if i < 8 { ("action", json!({ "type": "play" })) } else { ("rename", json!({ "name": format!("Name {i}") })) };
+        let req = reqwest::Client::new().post(format!("{}/api/{path}", servers[i % 2].base)).bearer_auth(&token).json(&body);
+        requests.spawn(async move { req.send().await.unwrap().status() });
+    }
+    assert!(requests.join_all().await.iter().all(|status| *status == 200));
+
+    let pet: Value = sqlx::query_scalar("SELECT pet FROM pets WHERE household_id = $1").bind(household).fetch_one(&pg).await.unwrap();
+    assert_eq!(pet["care"]["plays"], 9 + 8);
+    let lines: Vec<String> = sqlx::query_scalar("SELECT text FROM events WHERE household_id = $1 AND text LIKE '% renamed %' ORDER BY id")
+        .bind(household)
+        .fetch_all(&pg)
+        .await
+        .unwrap();
+    assert_eq!(lines.len(), 40);
+    // Every rename saw the one before it.
+    let mut name = "Nibbles".to_string();
+    for line in lines {
+        let (old, new) = line.strip_prefix("Emil renamed ").unwrap().split_once(" to ").unwrap();
+        assert_eq!(old, name);
+        name = new.to_string();
+    }
+    assert_eq!(pet["name"], name);
+
+    let (one, two) = tokio::join!(servers[0].post(&token, "gift", json!({})), servers[1].post(&token, "gift", json!({})));
+    let mut statuses = [one.0.as_u16(), two.0.as_u16()];
+    statuses.sort();
+    assert_eq!(statuses, [200, 409], "one gift a day");
+}
+
+#[tokio::test]
+async fn two_servers_push_once_and_a_broken_pet_stops_nobody_else() {
+    let (url, pg) = database().await;
+    Server::start(&url, &[]).await.stop().await;
+    // Household 1's pet can't be loaded; it comes first in every tick.
+    sqlx::query("UPDATE pets SET pet = '{}'").execute(&pg).await.unwrap();
+    let mut pet = adult(Utc::now());
+    pet["fullness"] = json!(10.0);
+    let household = add_household(&pg, "a", &pet).await;
+
+    let pushes = Arc::new(AtomicUsize::new(0));
+    let counter = pushes.clone();
+    let push_service = axum::Router::new().fallback(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+        async { StatusCode::CREATED }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/device", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, push_service).await });
+    // The example keys from RFC 8291.
+    sqlx::query("INSERT INTO push_subs (endpoint, household_id, p256dh, auth) VALUES ($1, $2, $3, $4)")
+        .bind(endpoint)
+        .bind(household)
+        .bind("BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4")
+        .bind("BTBZMqHH6r4Tts7J_aSIgg")
+        .execute(&pg)
+        .await
+        .unwrap();
+    let vapid = std::process::Command::new(env!("CARGO_BIN_EXE_hammi-server")).arg("gen-vapid").output().unwrap();
+    let vapid = String::from_utf8(vapid.stdout).unwrap();
+    let env: Vec<(&str, &str)> = vapid.lines().map(|l| l.split_once('=').unwrap()).collect();
+
+    // Hold the pet until both servers' first tick is waiting for it.
+    let mut hold = pg.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM pets WHERE household_id = $1 FOR UPDATE").bind(household).execute(&mut *hold).await.unwrap();
+    let servers = [Server::start(&url, &env).await, Server::start(&url, &env).await];
+    while waiting(&pg).await < 2 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    hold.commit().await.unwrap();
+
+    while pushes.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(pushes.load(Ordering::SeqCst), 1);
+    for server in &servers {
+        assert!(server.log().contains("tick failed for household 1"));
+    }
+}
+
+#[tokio::test]
+async fn health_needs_postgres() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let name = url.rsplit_once('/').unwrap().1;
+    pg.close().await;
+    let admin = PgPool::connect(&url.replace(name, "postgres")).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)"))).execute(&admin).await.unwrap();
+    let res = reqwest::get(format!("{}/api/health", server.base)).await.unwrap();
+    assert_eq!(res.status(), 503);
+}

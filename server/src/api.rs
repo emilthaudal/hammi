@@ -8,13 +8,13 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::db::{Event, PushSub, Treasure};
+use crate::db::{self, Event, Member, PushSub, Treasure, World};
 use crate::game::{Action, ActionKind, Food, Form, Game, Mood, Stage};
-use crate::{gifts, Config, Shared, World};
+use crate::{gifts, Shared};
 
 pub fn router(state: Shared) -> Router {
     Router::new()
-        .route("/api/health", get(|| async { "ok" }))
+        .route("/api/health", get(health))
         .route("/api/login", post(login))
         .route("/api/state", get(get_state))
         .route("/api/action", post(action))
@@ -48,10 +48,13 @@ fn bad_request(msg: &str) -> ApiError {
 
 type ApiResult<T> = Result<T, ApiError>;
 
-/// The logged-in player's name, from the bearer token.
-pub struct Player(String);
+async fn health(State(s): State<Shared>) -> Result<&'static str, StatusCode> {
+    sqlx::query("SELECT 1").execute(&s.pool).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok("ok")
+}
 
-impl FromRequestParts<Shared> for Player {
+/// The logged-in player, from the bearer token.
+impl FromRequestParts<Shared> for Member {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &Shared) -> Result<Self, Self::Rejection> {
@@ -62,8 +65,7 @@ impl FromRequestParts<Shared> for Player {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or_else(unauthorized)?;
-        let name = state.world.lock().unwrap().db.session_name(token)?;
-        name.map(Player).ok_or_else(unauthorized)
+        db::member_by_token(&state.pool, token).await?.ok_or_else(unauthorized)
     }
 }
 
@@ -98,14 +100,15 @@ struct Celebration {
     text: String,
 }
 
-fn view(w: &World, now: DateTime<Utc>, config: &Config, who: &str) -> ApiResult<PetView> {
-    let p = &w.pet;
-    let today = now.with_timezone(&config.tz).date_naive();
+async fn view(w: &mut World, member_id: i64) -> ApiResult<PetView> {
+    let gift_available = w.pet.stage != Stage::Egg && !w.gift_claimed(member_id).await?;
+    let events = w.recent_events().await?;
+    let (p, now) = (&w.pet, w.now);
     Ok(PetView {
         wish: p.wish.map(|w| w.kind),
         favourite_food: p.favourite_food.filter(|_| p.favourite_known),
-        celebration: p.celebration(now, config.tz, &config.special_days).map(|(kind, text)| Celebration { kind, text }),
-        gift_available: p.stage != Stage::Egg && !w.db.gift_claimed(who, today)?,
+        celebration: p.celebration(now, w.tz, &w.special_days).map(|(kind, text)| Celebration { kind, text }),
+        gift_available,
         name: p.name.clone(),
         stage: p.stage,
         form: p.form,
@@ -120,12 +123,21 @@ fn view(w: &World, now: DateTime<Utc>, config: &Config, who: &str) -> ApiResult<
         lights_off: p.lights_off,
         mood: p.mood(),
         server_time: now,
-        events: w.db.recent_events(30)?,
+        events,
     })
 }
 
+/// Trimmed input. Postgres can't store NUL, and no name or passcode needs any other control character.
+fn clean_text<'a>(what: &str, raw: &'a str) -> ApiResult<&'a str> {
+    let text = raw.trim();
+    if text.chars().any(char::is_control) {
+        return Err(bad_request(&format!("{what} can't contain control characters")));
+    }
+    Ok(text)
+}
+
 fn clean_name(raw: &str, max: usize) -> ApiResult<String> {
-    let name = raw.trim();
+    let name = clean_text("name", raw)?;
     if name.is_empty() || name.chars().count() > max {
         return Err(bad_request(&format!("name must be 1–{max} characters")));
     }
@@ -145,27 +157,26 @@ struct LoginRes {
 }
 
 async fn login(State(s): State<Shared>, Json(req): Json<LoginReq>) -> ApiResult<Json<LoginRes>> {
-    if req.passcode.trim() != s.config.passcode {
+    let passcode = clean_text("passcode", &req.passcode)?;
+    let Some(household_id) = db::household_by_code(&s.pool, passcode).await? else {
         return Err(ApiError(StatusCode::UNAUTHORIZED, "that's not the passcode".into()));
-    }
+    };
     let name = clean_name(&req.name, 24)?;
     let token = hex::encode(rand::random::<[u8; 32]>());
-    let mut w = s.world.lock().unwrap();
-    w.db.create_session(&token, &name)?;
-    let now = s.clock.now();
-    w.advance(now, &s.config)?;
-    if w.pet.find_egg(now) {
-        w.db.add_event(now, &name, &format!("{name} found a little egg 🥚"))?;
-        w.db.save_world(&w.pet, &w.notify)?;
+    let mut w = World::open(&s.pool, &s.clock, household_id).await?;
+    w.create_session(&token, &name).await?;
+    if w.pet.find_egg(w.now) {
+        w.add_event(w.now, &name, &format!("{name} found a little egg 🥚")).await?;
     }
+    w.commit().await?;
     Ok(Json(LoginRes { token, name }))
 }
 
-async fn get_state(State(s): State<Shared>, Player(who): Player) -> ApiResult<Json<PetView>> {
-    let mut w = s.world.lock().unwrap();
-    let now = s.clock.now();
-    w.advance(now, &s.config)?;
-    Ok(Json(view(&w, now, &s.config, &who)?))
+async fn get_state(State(s): State<Shared>, who: Member) -> ApiResult<Json<PetView>> {
+    let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
+    let state = view(&mut w, who.id).await?;
+    w.commit().await?;
+    Ok(Json(state))
 }
 
 #[derive(Deserialize)]
@@ -185,10 +196,7 @@ struct ActionRes {
     reaction: &'static str,
 }
 
-async fn action(State(s): State<Shared>, Player(who): Player, Json(req): Json<ActionReq>) -> ApiResult<Json<ActionRes>> {
-    let mut w = s.world.lock().unwrap();
-    let now = s.clock.now();
-    w.advance(now, &s.config)?;
+async fn action(State(s): State<Shared>, who: Member, Json(req): Json<ActionReq>) -> ApiResult<Json<ActionRes>> {
     if let Some(food) = req.food {
         let fits = match req.kind {
             ActionKind::Meal => food.is_meal(),
@@ -199,19 +207,21 @@ async fn action(State(s): State<Shared>, Player(who): Player, Json(req): Json<Ac
             return Err(bad_request("that food doesn't go with that action"));
         }
     }
+    let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
     if matches!(req.kind, ActionKind::Meal | ActionKind::Snack) {
         w.pet.ensure_favourite(rand::random::<f64>());
     }
     let action = Action { kind: req.kind, won: req.won, game: req.game, food: req.food };
-    let outcome = w.pet.act(action, rand::random_range(60..=120), now);
+    let outcome = w.pet.act(action, rand::random_range(60..=120), w.now);
     if let Some(log) = &outcome.log {
-        w.db.add_or_merge_event(now, &who, &format!("{who} {log}"), chrono::Duration::minutes(30))?;
+        w.add_or_merge_event(&who.name, &format!("{} {log}", who.name)).await?;
     }
     if let Some(discovery) = &outcome.discovery {
-        w.db.add_event(now, &who, &format!("{who} {discovery}"))?;
+        w.add_event(w.now, &who.name, &format!("{} {discovery}", who.name)).await?;
     }
-    w.db.save_world(&w.pet, &w.notify)?;
-    Ok(Json(ActionRes { state: view(&w, now, &s.config, &who)?, reaction: outcome.reaction }))
+    let state = view(&mut w, who.id).await?;
+    w.commit().await?;
+    Ok(Json(ActionRes { state, reaction: outcome.reaction }))
 }
 
 #[derive(Serialize)]
@@ -222,22 +232,21 @@ struct GiftRes {
     state: PetView,
 }
 
-async fn gift(State(s): State<Shared>, Player(who): Player) -> ApiResult<Json<GiftRes>> {
-    let mut w = s.world.lock().unwrap();
-    let now = s.clock.now();
-    w.advance(now, &s.config)?;
+async fn gift(State(s): State<Shared>, who: Member) -> ApiResult<Json<GiftRes>> {
+    let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
     if w.pet.stage == Stage::Egg {
         return Err(ApiError(StatusCode::CONFLICT, "Hammi hasn't hatched yet".into()));
     }
-    let today = now.with_timezone(&s.config.tz).date_naive();
-    let found: Vec<String> = w.db.treasures()?.into_iter().map(|t| t.item).collect();
+    let found: Vec<String> = db::treasures(&mut *w.tx, who.household_id).await?.into_iter().map(|t| t.item).collect();
     let item = gifts::pick(&found, &mut || rand::random::<f64>());
-    let Some(is_new) = w.db.claim_gift(&who, today, item, now)? else {
+    let Some(is_new) = w.claim_gift(who.id, item).await? else {
         return Err(ApiError(StatusCode::CONFLICT, "already opened today's gift".into()));
     };
-    let name = w.pet.name.clone();
-    w.db.add_event(now, &who, &format!("{name} found {} for {who}", gifts::pretty_name(item)))?;
-    Ok(Json(GiftRes { item, is_new, state: view(&w, now, &s.config, &who)? }))
+    let text = format!("{} found {} for {}", w.pet.name, gifts::pretty_name(item), who.name);
+    w.add_event(w.now, &who.name, &text).await?;
+    let state = view(&mut w, who.id).await?;
+    w.commit().await?;
+    Ok(Json(GiftRes { item, is_new, state }))
 }
 
 #[derive(Serialize)]
@@ -245,8 +254,8 @@ struct TreasuresRes {
     items: Vec<Treasure>,
 }
 
-async fn treasures(State(s): State<Shared>, _: Player) -> ApiResult<Json<TreasuresRes>> {
-    Ok(Json(TreasuresRes { items: s.world.lock().unwrap().db.treasures()? }))
+async fn treasures(State(s): State<Shared>, who: Member) -> ApiResult<Json<TreasuresRes>> {
+    Ok(Json(TreasuresRes { items: db::treasures(&s.pool, who.household_id).await? }))
 }
 
 #[derive(Deserialize)]
@@ -254,15 +263,14 @@ struct RenameReq {
     name: String,
 }
 
-async fn rename(State(s): State<Shared>, Player(who): Player, Json(req): Json<RenameReq>) -> ApiResult<Json<PetView>> {
+async fn rename(State(s): State<Shared>, who: Member, Json(req): Json<RenameReq>) -> ApiResult<Json<PetView>> {
     let name = clean_name(&req.name, 16)?;
-    let mut w = s.world.lock().unwrap();
-    let now = s.clock.now();
-    w.advance(now, &s.config)?;
+    let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
     let old = std::mem::replace(&mut w.pet.name, name.clone());
-    w.db.add_event(now, &who, &format!("{who} renamed {old} to {name}"))?;
-    w.db.save_world(&w.pet, &w.notify)?;
-    Ok(Json(view(&w, now, &s.config, &who)?))
+    w.add_event(w.now, &who.name, &format!("{} renamed {old} to {name}", who.name)).await?;
+    let state = view(&mut w, who.id).await?;
+    w.commit().await?;
+    Ok(Json(state))
 }
 
 #[derive(Serialize)]
@@ -288,12 +296,12 @@ struct SubscribeKeys {
     auth: String,
 }
 
-async fn subscribe(State(s): State<Shared>, _: Player, Json(req): Json<SubscribeReq>) -> ApiResult<StatusCode> {
+async fn subscribe(State(s): State<Shared>, who: Member, Json(req): Json<SubscribeReq>) -> ApiResult<StatusCode> {
     if !req.endpoint.starts_with("https://") {
         return Err(bad_request("endpoint must be https"));
     }
     let sub = PushSub { endpoint: req.endpoint, p256dh: req.keys.p256dh, auth: req.keys.auth };
-    s.world.lock().unwrap().db.upsert_push_sub(&sub)?;
+    db::upsert_push_sub(&s.pool, &who, &sub).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -302,7 +310,7 @@ struct UnsubscribeReq {
     endpoint: String,
 }
 
-async fn unsubscribe(State(s): State<Shared>, _: Player, Json(req): Json<UnsubscribeReq>) -> ApiResult<StatusCode> {
-    s.world.lock().unwrap().db.delete_push_sub(&req.endpoint)?;
+async fn unsubscribe(State(s): State<Shared>, who: Member, Json(req): Json<UnsubscribeReq>) -> ApiResult<StatusCode> {
+    db::delete_push_sub(&s.pool, who.household_id, &req.endpoint).await?;
     Ok(StatusCode::NO_CONTENT)
 }
