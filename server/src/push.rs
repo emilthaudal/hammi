@@ -1,5 +1,7 @@
 //! Web Push delivery over VAPID. Builds encrypted requests with the web-push crate and sends them with reqwest.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use web_push::{
@@ -26,7 +28,7 @@ pub enum Delivery {
 impl Pusher {
     pub fn new(private_key: String, public_key: String, subject: String) -> Result<Self> {
         VapidSignatureBuilder::from_base64_no_sub(&private_key).context("VAPID_PRIVATE_KEY is not a valid key")?;
-        Ok(Pusher { private_key, public_key, subject, http: reqwest::Client::new() })
+        Ok(Pusher { private_key, public_key, subject, http: reqwest::Client::builder().timeout(Duration::from_secs(20)).build()? })
     }
 
     pub async fn send(&self, sub: &PushSub, note: &Note) -> Result<Delivery> {
@@ -45,7 +47,8 @@ impl Pusher {
         for (k, v) in req.headers() {
             out = out.header(k.as_str(), v.as_bytes());
         }
-        let res = out.send().await?;
+        // The URL is the subscription's secret; keep it out of the logs.
+        let res = out.send().await.map_err(reqwest::Error::without_url)?;
         match res.status().as_u16() {
             200..=299 => Ok(Delivery::Sent),
             404 | 410 => Ok(Delivery::Gone),

@@ -24,7 +24,7 @@ const DOZE_OFF_LIGHTS_ON: Duration = Duration::minutes(10);
 const DOZE_OFF_LIGHTS_OFF: Duration = Duration::minutes(5);
 
 /// A configured date to celebrate every year, e.g. a birthday.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpecialDay {
     pub month: u32,
     pub day: u32,

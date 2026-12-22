@@ -1,6 +1,6 @@
 # Hammi design
 
-Hammi is a pet hamster inspired by the physical Tamagotchi, built as an installable web app (PWA). One Hammi is shared by the household: everyone who logs in looks after the same pet, on any device.
+Hammi is a pet hamster inspired by the physical Tamagotchi, built as an installable web app (PWA). Each household has one Hammi: everyone who logs in with the household's passcode looks after the same pet, on any device.
 
 The game is gentle. Neglect only makes Hammi sad; it never dies, gets sick or runs away, and a sad Hammi cheers up as soon as someone cares for it again. Every adult form is a good outcome.
 
@@ -8,12 +8,24 @@ The game is gentle. Neglect only makes Hammi sad; it never dies, gets sick or ru
 
 ```
 web/     Vite + React + TypeScript PWA (static build)
-server/  Rust (axum + SQLite) — owns the game, serves the API and web/dist
+server/  Rust (axum + Postgres) — owns the game, serves the API and web/dist
 ```
 
-The server is authoritative. It ticks the simulation once a minute whether or not anyone has the app open, persists to SQLite, and sends Web Push notifications. The client renders state, sends actions, and runs the mini-game locally (it reports only the result).
+The server is authoritative. It ticks every household's pet once a minute whether or not anyone has the app open, and sends Web Push notifications. The client renders state, sends actions, and runs the mini-game locally (it reports only the result).
 
-Deployed as one Railway service from the root `Dockerfile`, with a volume mounted at `/data` for the database.
+Postgres is the source of truth; the server keeps no pet in memory. Every request and every tick is one transaction that locks the household's pet row, brings the pet up to now, applies the change and saves it, so two servers can briefly run side by side during a deploy. What to push is decided and saved in that transaction and sent after it commits: a push can be lost in a crash, but is never sent twice.
+
+Deployed as one Railway service from the root `Dockerfile`, plus a Postgres database.
+
+### Data
+
+The schema is in `server/migrations` and is applied at startup. A **household** has a passcode (`code`), a time zone and special days. **Members** are the names people logged in with, spelled exactly as typed. **Sessions** store only the sha256 of the token. A household has one active **pet**: the simulation state is JSON, and its **events** (the diary) are trimmed to the newest 200. **Gifts** belong to a member, **treasures** and **push subscriptions** to the household. Every query is limited to the caller's household.
+
+### First start
+
+When there are no households yet, the server creates one from `HAMMI_PASSCODE`, `HAMMI_TZ` and `HAMMI_CELEBRATE` before it starts listening. These three are not read after that.
+
+If `LEGACY_SQLITE_PATH` (or `DATABASE_PATH`) is set, the pet and everything around it is imported from that SQLite database, in one transaction, from a copy so the original is never written to. A missing or damaged file, or one without a pet, stops the server and leaves Postgres empty. Only with no path set does the household start with a new egg.
 
 ## Pet state
 
@@ -103,11 +115,11 @@ All run on the client and report a score of 0–5 as `won`. Choosing Play opens 
 
 **Wishes.** While Hammi is awake between 09:00 and 20:00 local and has no wish, each minute there is a 1-in-240 chance (about one wish every four hours) that it starts wishing for one of: `meal` (only if fullness < 80), `snack`, `play` (only if energy > 20), `clean` (only if poops > 0), `pet`. A wish lasts 2 hours, then fades with no penalty. Doing the wished-for action (with a non-refused reaction) grants it: extra fun +15, reaction `delighted` instead of the normal one, and a diary line "Emil granted Hammi's wish for a snack".
 
-**Daily gift.** Once per local day per player name, Hammi has found something. `POST /api/gift` claims it: the server picks one of 16 treasures (`acorn`, `sunflower`, `pebble`, `clover`, `feather`, `button`, `shell`, `ribbon`, `star`, `key`, `berry`, `leaf`, `marble`, `bell`, `heartstone`, `crown`). `crown` is rare (2%); otherwise items not yet in the treasure box are favoured (70% when any remain). The treasure box is shared by the household.
+**Daily gift.** Once per local day per member, Hammi has found something. `POST /api/gift` claims it: the server picks one of 16 treasures (`acorn`, `sunflower`, `pebble`, `clover`, `feather`, `button`, `shell`, `ribbon`, `star`, `key`, `berry`, `leaf`, `marble`, `bell`, `heartstone`, `crown`). `crown` is rare (2%); otherwise items not yet in the treasure box are favoured (70% when any remain). The treasure box is shared by the household.
 
 **Birthdays.** Every 7 days after hatching Hammi has a birthday: a diary line, a milestone push ("Hammi is 2 weeks old today! 🎂") and `celebration` is set for that local day.
 
-**Special days.** `HAMMI_CELEBRATE` lists dates as `MM-DD|message` separated by `;` (e.g. `05-21|Happy birthday, love! 💐;08-14|Happy anniversary! 💕`). On that local date `celebration` carries the message, the diary gets it, and a milestone push goes out in the morning.
+**Special days.** Each household has a list of dates with a message. `HAMMI_CELEBRATE` sets it on the first start, as `MM-DD|message` separated by `;` (e.g. `05-21|Happy birthday, love! 💐;08-14|Happy anniversary! 💕`). On that local date `celebration` carries the message, the diary gets it, and a milestone push goes out in the morning.
 
 **Seasonal hats** are client-only, from the device's local date: pumpkin Oct 24–31, Santa hat Dec 1–26, party hat Dec 31–Jan 1, heart Feb 14. A celebration (cake + party hat) takes precedence.
 
@@ -141,7 +153,7 @@ POST   /api/rename          { name } → PetView                         1–16 
 GET    /api/push/key        → { publicKey }                            VAPID public key, base64url
 POST   /api/push/subscribe  PushSubscription JSON (endpoint, keys.p256dh, keys.auth) → 204
 POST   /api/push/unsubscribe { endpoint } → 204
-GET    /api/health          → "ok"
+GET    /api/health          → "ok"      503 when Postgres does not answer
 ```
 
 ```ts
@@ -168,18 +180,19 @@ type PetView = {
 };
 ```
 
-Auth is a single shared household passcode (`HAMMI_PASSCODE`). Logging in with a name gives a long-lived token; the name appears in the event log ("Emil fed Hammi a meal").
+Auth is one shared passcode per household. Logging in with it and a name gives a long-lived token; the name appears in the event log ("Emil fed Hammi a meal").
 
 ## Configuration
 
 | Env var | Default | |
 |---|---|---|
 | `PORT` | `8080` | |
-| `DATABASE_PATH` | `hammi.db` | `/data/hammi.db` on Railway |
-| `HAMMI_PASSCODE` | — | required |
-| `HAMMI_TZ` | `Europe/Copenhagen` | sleep schedule and quiet hours |
+| `DATABASE_URL` | — | required, Postgres |
+| `LEGACY_SQLITE_PATH` | `DATABASE_PATH` | first start only: SQLite database to import, empty for none. `DATABASE_PATH` is `/data/hammi-v2.db` in the container |
+| `HAMMI_PASSCODE` | — | first start only, and required then |
+| `HAMMI_TZ` | `Europe/Copenhagen` | first start only: sleep schedule and quiet hours |
 | `VAPID_PRIVATE_KEY` / `VAPID_PUBLIC_KEY` | — | generate with `hammi-server gen-vapid`; push is disabled when unset |
 | `VAPID_SUBJECT` | `mailto:hammi@example.com` | |
 | `STATIC_DIR` | `../web/dist` | `/app/web` in the container |
-| `HAMMI_CELEBRATE` | — | special days, see Surprises |
+| `HAMMI_CELEBRATE` | — | first start only: special days, see Surprises |
 | `HAMMI_SPEED` | `1` | time multiplier for local testing (e.g. `60` = one hour per minute) |
