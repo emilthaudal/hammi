@@ -106,6 +106,8 @@ pub struct Guest {
     pub secret_form: Option<SecretForm>,
     pub fur: Option<Fur>,
     pub patch: Option<Fur>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grey_patch: bool,
 }
 
 /// Requests of one household that may be under way at once, and how long one may wait for the others: as long as Postgres
@@ -296,6 +298,7 @@ impl World {
             secret_form: friend.secret_form,
             fur: friend.fur,
             patch: friend.patch(),
+            grey_patch: friend.grey_patch(),
         };
         let line = format!("{} went to see {} at {} 🌼", guest.name, shown(&self.pet.name), shown(&self.home));
         self.send_home(id, minute, &line, false).await?;

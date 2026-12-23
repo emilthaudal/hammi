@@ -14,14 +14,16 @@ export const FORMS: Look<Form | SecretForm>[] = [
   { id: "starry", name: "Starry", hint: "Believes in wishes" },
 ];
 
-export const FURS: Look<Fur>[] = [
+/** `original` is a pet without a fur colour: from before there were colours, or from a very lucky egg. */
+export const FURS: Look<Fur | "original">[] = [
   { id: "honey", name: "Honey", hint: "Warm and golden" },
   { id: "snow", name: "Snow", hint: "Hard to spot in winter" },
   { id: "cocoa", name: "Cocoa", hint: "Goes well with milk" },
   { id: "marmalade", name: "Marmalade", hint: "Stripy, like good toast" },
   { id: "cookie", name: "Cookie", hint: "Dipped in cream, and rare" },
   { id: "midnight", name: "Midnight", hint: "Wears its own stars, and very rare" },
+  { id: "original", name: "Original", hint: "The very first of its kind" },
 ];
 
 export const formOf = (p: Pick<PetView, "form" | "secretForm">) => p.secretForm ?? p.form;
-export const furOf = (p: Pick<PetView, "fur">) => p.fur ?? "honey";
+export const furOf = (p: Pick<PetView, "fur">) => p.fur ?? "original";

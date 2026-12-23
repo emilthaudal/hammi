@@ -1062,7 +1062,8 @@ async fn the_album_has_a_households_own_pets_at_home_and_in_the_meadow() {
     assert_eq!((status, &egg["stage"], &egg["fur"]), (StatusCode::OK, &json!("egg"), &Value::Null));
     let (_, mut pip, _) = active_pet(&pg, a).await;
     let fur = pip["fur"].clone();
-    assert!(fur.is_string());
+    // Null for the one egg in a hundred with the original look.
+    assert!(fur.is_string() || fur.is_null());
     assert_eq!(album(&ada).await, [stella.clone(), nibbles(false)]);
 
     pip["egg_found_at"] = json!(Utc::now() - chrono::Duration::minutes(6));
@@ -1072,6 +1073,27 @@ async fn the_album_has_a_households_own_pets_at_home_and_in_the_meadow() {
     assert_eq!(album(&ada).await, [stella, nibbles(false), json!(["Pip", null, null, fur, true])]);
     assert_eq!(album(&bo).await.len(), 1);
     assert_eq!(active_pet(&pg, b).await.1["name"], "Nibbles");
+}
+
+#[tokio::test]
+async fn an_egg_without_a_colour_hatches_with_the_original_look() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let household = add_household(&pg, "a", &live_pet()).await;
+    let token = server.login("a", "Emil").await;
+    let id = active_pet(&pg, household).await.0;
+    server.post(&token, "egg", json!({ "pet": id, "name": "Pip" })).await;
+    // The egg that one in a hundred gets, with a patch from an elder that has no colour either.
+    let patch = json!({ "name": "Nibbles", "what": { "patch": "honey" }, "grey": true });
+    let found = Utc::now() - chrono::Duration::minutes(6);
+    set_pet(&pg, household, json!({ "fur": null, "takes_after": patch, "egg_found_at": found })).await;
+
+    let state = server.get(&token, "state").await;
+    assert_eq!((&state["stage"], &state["fur"]), (&json!("baby"), &Value::Null));
+    assert_eq!((&state["patch"], &state["greyPatch"]), (&json!("honey"), &json!(true)));
+    assert_eq!(active_pet(&pg, household).await.1["takes_after"], patch);
+    let pets = server.get(&token, "album").await["pets"].clone();
+    assert_eq!((&pets[1]["name"], &pets[1]["fur"], &pets[1]["greyPatch"]), (&json!("Pip"), &Value::Null, &json!(true)));
 }
 
 #[tokio::test]
