@@ -313,6 +313,10 @@ The server serves the built web app too. Vite's hashed files under `/assets` are
 
 The service worker keeps the last page and its assets for offline use. It serves hashed assets from that cache without asking the server again, and drops those of older builds when it sees a new page.
 
+**Opening.** `early.js` asks for `/api/state` while the app itself still downloads, and the app takes that answer as its first one, so the pet shows a round trip sooner. Without an answer from it, the app asks by itself.
+
+**The LCD** ticks 12 times a second, and every frame during a mini-game. Between ticks the app sleeps, and a tick that gives the same picture isn't painted again, so an open screen costs little battery. A hidden app neither draws nor asks for the state.
+
 ## Configuration
 
 | Env var | Default | |
