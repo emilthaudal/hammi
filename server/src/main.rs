@@ -131,12 +131,16 @@ async fn connect(database_url: &str) -> Result<PgPool> {
         ("idle_in_transaction_session_timeout", "30s"),
     ]);
     // sqlx pings a connection before taking it back, without a time limit: a dead one would use up its place for good.
-    let pool_options = PgPoolOptions::new().acquire_timeout(StdDuration::from_secs(5)).after_release(|conn, _| {
-        Box::pin(async move {
-            timeout(StdDuration::from_secs(5), conn.ping()).await.map_err(|_| sqlx::Error::PoolTimedOut)??;
-            Ok(true)
-        })
-    });
+    let pool_options = PgPoolOptions::new()
+        .acquire_timeout(StdDuration::from_secs(5))
+        // After a silent network loss every idle connection is dead, and the ticker would find only one a minute.
+        .idle_timeout(StdDuration::from_secs(30))
+        .after_release(|conn, _| {
+            Box::pin(async move {
+                timeout(StdDuration::from_secs(5), conn.ping()).await.map_err(|_| sqlx::Error::PoolTimedOut)??;
+                Ok(true)
+            })
+        });
     let started = Instant::now();
     loop {
         match pool_options.clone().connect_with(options.clone()).await {

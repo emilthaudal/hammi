@@ -15,6 +15,8 @@ The server is authoritative. It ticks every household's pet once a minute whethe
 
 Postgres is the source of truth; the server keeps no pet in memory. Every request and every tick is one transaction that locks the household's pet row, brings the pet up to now, applies the change and saves it, so two servers can briefly run side by side during a deploy. What to push is decided and saved in that transaction and sent after it commits: a push can be lost in a crash, but is never sent twice.
 
+The server closes a database connection that has been idle for 30 seconds. A network can drop connections without closing them, and the ticker would otherwise try the dead ones one a minute while no pet moves on.
+
 Requests of one household also take turns inside the server, before they take a database connection. Otherwise a flood from one household would hold all 10 connections while it waits for its own pet, and everyone else would wait with it. At most 32 requests of a household can be under way, and one waits at most 10 seconds for its turn; after that the answer is a friendly 429. Each takes a few milliseconds, so a family doesn't come near that. The ticker doesn't take turns: it waits for the pet's row only. A request that concerns two households, such as a yes to a friend link, takes only the turn of the household that sends it, so no two requests can wait for each other's turns.
 
 Deployed as one Railway service from the root `Dockerfile`, plus a Postgres database.

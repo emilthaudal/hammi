@@ -519,6 +519,19 @@ async fn waiting(pg: &PgPool) -> i64 {
         .unwrap()
 }
 
+/// Until the server's connections that don't wait for a lock have been idle for a while. sqlx pings one twice as it
+/// takes it back, the second time without a time limit: lost between the two, it would hang for good.
+async fn settled(pg: &PgPool) {
+    // One connection for every look, so that the test's other ones count as idle too.
+    let mut watch = pg.acquire().await.unwrap();
+    let sql = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
+        AND (state = 'active' AND wait_event_type IS DISTINCT FROM 'Lock'
+            OR state = 'idle' AND state_change > clock_timestamp() - interval '500 milliseconds')";
+    while sqlx::query_scalar::<_, i64>(sql).fetch_one(&mut *watch).await.unwrap() > 0 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Until requests to both of two servers wait for a pet: one of each in Postgres, and the rest behind it in the server.
 async fn all_waiting(pg: &PgPool) {
     while waiting(pg).await < 2 {
@@ -547,6 +560,7 @@ async fn the_ticker_survives_a_lost_connection() {
     while waiting(&pg).await < 1 {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    settled(&pg).await;
     proxy.stall.send(()).unwrap();
     while proxy.lost.load(Ordering::SeqCst) == 0 {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -561,6 +575,48 @@ async fn the_ticker_survives_a_lost_connection() {
     let recovered = tokio::time::timeout(Duration::from_secs(60), recovered).await;
     assert!(recovered.is_ok(), "{} connections still lost:\n{}", proxy.lost.load(Ordering::SeqCst), server.log());
     assert!(server.log().contains(&format!("tick timed out for household {stuck}")), "{}", server.log());
+}
+
+/// Takes a minute: the server ticks at its real pace.
+#[tokio::test]
+async fn many_lost_connections_do_not_hold_up_the_ticker() {
+    let (url, pg) = database().await;
+    Server::start(&url, &[]).await.stop().await;
+    let household = add_household(&pg, "a", &adult(Utc::now())).await;
+    let last_tick = async || -> String {
+        let sql = "SELECT pet->>'last_tick' FROM pets WHERE household_id = $1";
+        sqlx::query_scalar(sql).bind(household).fetch_one(&pg).await.unwrap()
+    };
+    let added = last_tick().await;
+
+    let proxy = Proxy::start(&url, Duration::ZERO);
+    let server = Server::start(&proxy.url, &[]).await;
+    // Requests at the same moment, so that the server has many connections.
+    let mut all = tokio::task::JoinSet::new();
+    for _ in 0..50 {
+        all.spawn(reqwest::get(format!("{}/api/health", server.base)));
+    }
+    all.join_all().await;
+    while last_tick().await == added {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    settled(&pg).await;
+    let before = last_tick().await;
+    proxy.stall.send(()).unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let lost = proxy.lost.load(Ordering::SeqCst);
+    assert!(lost >= 5, "only {lost} connections");
+
+    // The next tick or the one after. One dead connection a tick would take five minutes or more.
+    let ticked = async {
+        while last_tick().await == before {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let since = std::time::Instant::now();
+    let ticked = tokio::time::timeout(Duration::from_secs(130), ticked).await;
+    assert!(ticked.is_ok(), "{}", server.log());
+    println!("{lost} connections lost, ticked again after {:?}", since.elapsed());
 }
 
 #[tokio::test]
