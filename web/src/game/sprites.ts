@@ -18,6 +18,8 @@ export type Face = {
   /** Content closed eyes as the resting face. */
   sleepy?: boolean;
   lashes?: boolean;
+  /** Row of the cheeks in a fur colour, when not right under the eyes. */
+  cheekY?: number;
 };
 
 export type Body = {
@@ -27,6 +29,8 @@ export type Body = {
   /** Worn when it has no other hat on. */
   cap?: Hat;
   face: Face;
+  /** The shade of its coat in a fur colour, set by `coat`. */
+  fur?: number;
   /** Milliseconds per wander step. */
   step: number;
 };
@@ -334,7 +338,8 @@ const curious: Body = {
   frames: [bitmap(curiousRows("...##.........##...")), bitmap(curiousRows("....##.......##...."))],
   worn: [[[glasses, 3, 4], [scarf, 3, 12]], [[glasses, 3, 4], [scarf, 3, 12]]],
   cap: explorerHat,
-  face: { cx: 9, eyeY: 6, eyeL: 5, eyeW: 1, eyeH: 2, mouthY: 10 },
+  // The cheeks go below the glasses.
+  face: { cx: 9, eyeY: 6, eyeL: 5, eyeW: 1, eyeH: 2, mouthY: 10, cheekY: 10 },
   step: 260,
 };
 
@@ -380,72 +385,81 @@ const starry: Body = {
 export const BODIES = { baby, kid } as const;
 export const ADULTS: Record<Form | SecretForm, Body> = { chonky, zoomy, fluffy, snuggly, blossom, dreamy, curious, starry };
 
-// --- Fur colours. Each has its own tint and its own markings, so they also differ without the tint.
+// --- Fur colours. Each colours the whole body and has pink cheeks; see `furs` in `PALETTES`.
 
-/** The tints' shades in a frame; see `PALETTES`. */
-export const TINTS = { snow: 3, cocoa: 4, marmalade: 5, cookie: 6, midnight: 7, honey: 8 } as const;
+/** Where each colour's shades start in a frame: its coat, then its ears and brow, then its other markings. */
+export const COATS: Record<Fur, number> = { honey: 9, snow: 12, cocoa: 15, marmalade: 18, cookie: 21, midnight: 24 };
+const CHEEK = 27;
+const [COAT, SHADE, MARK] = [0, 1, 2];
 
 /** Where a fur pixel is, for the markings. */
 type Spot = { v: number; x: number; y: number; ear: boolean; face: Face; h: number };
 
-/** In the light mask around the eyes and mouth. */
-const muzzle = ({ x, y, face }: Spot) => ((x - face.cx) / (face.cx - face.eyeL + 1.6)) ** 2 + ((y - face.mouthY + 0.8) / 3.1) ** 2 < 1;
-const tummy = ({ x, y, face, h }: Spot) => ((x - face.cx) / 4.6) ** 2 + ((y - h + 2) / 3.6) ** 2 < 1;
+const byShade = ({ v }: Spot) => (v === 1 ? SHADE : COAT);
 
-/** The shade of each fur pixel, from its shade in a pet from before the colours. */
+/** Which of its colour's shades each fur pixel gets, from its shade in a pet from before the colours. */
 const MARKINGS: Record<Fur, (s: Spot) => number> = {
-  honey: (s) => (s.v === 1 ? TINTS.honey : 0),
-  snow: (s) => (s.ear ? 1 : TINTS.snow),
-  cocoa: (s) => (s.v === 0 && (muzzle(s) || tummy(s)) ? 0 : TINTS.cocoa),
+  honey: byShade,
+  snow: byShade,
+  cocoa: byShade,
   marmalade: (s) => {
     const side = Math.abs(s.x - s.face.cx) > s.face.cx - s.face.eyeL + 1;
-    return s.v === 1 || (side && s.y % 2 === 0) ? TINTS.marmalade : 0;
+    return s.v === 1 || (side && s.y % 2 === 0) ? SHADE : COAT;
   },
   cookie: (s) => {
-    if (s.ear) return 2;
+    if (s.ear) return SHADE;
     const dx = Math.abs(s.x - s.face.cx) - (s.face.cx - s.face.eyeL - (s.face.eyeW - 1) / 2);
     const dy = s.y - s.face.eyeY - (s.face.eyeH - 1) / 2;
-    const patch = (dx / (s.face.eyeW / 2 + 1)) ** 2 + (dy / (s.face.eyeH / 2 + 1)) ** 2 < 1;
-    return patch || s.y > s.face.mouthY + 2 ? TINTS.cookie : 0;
+    const rings = (dx / (s.face.eyeW / 2 + 1)) ** 2 + (dy / (s.face.eyeH / 2 + 1)) ** 2 < 1;
+    return rings || s.y > s.face.mouthY + (s.h > 13 ? 3 : 1) ? MARK : COAT;
   },
-  midnight: (s) => ((s.v === 0 && muzzle(s)) || (s.x * 5 + s.y * 7) % 23 === 0 ? 0 : TINTS.midnight),
+  midnight: (s) => {
+    const muzzle = ((s.x - s.face.cx) / (s.face.cx - s.face.eyeL + 1.6)) ** 2 + ((s.y - s.face.mouthY + 0.8) / 3.1) ** 2 < 1;
+    return s.v === 0 && !muzzle && (s.x * 5 + s.y * 7) % 23 === 0 ? MARK : byShade(s);
+  },
 };
+
+/** The patch over one ear: another fur, or the grey of a pet from before the colours. */
+type Patch = Fur | "original" | null;
+
+export const patchOf = (p: Pick<PetView, "patch" | "greyPatch">): Patch => (p.greyPatch ? "original" : p.patch);
 
 const coats = new Map<string, Body>();
 
 /**
- * The body in a fur colour, wearing its things, with a `patch` in another colour over one ear if it has that from
- * someone in the Meadow. An unknown colour, from a newer server, looks like a
- * pet from before the colours.
+ * The body in a fur colour, wearing its things, with a `patch` over one ear if it has that from someone in the Meadow.
+ * No colour, or one only a newer server knows, is the look from before the colours.
  */
-export function coat(name: keyof typeof BODIES | keyof typeof ADULTS, fur: Fur | null, patch: Fur | null = null): Body {
+export function coat(name: keyof typeof BODIES | keyof typeof ADULTS, fur: Fur | null, patch: Patch = null): Body {
   const key = `${name} ${fur} ${patch}`;
   const known = coats.get(key);
   if (known) return known;
   const plain = name === "baby" || name === "kid" ? BODIES[name] : ADULTS[name];
   const mark = fur ? MARKINGS[fur] : undefined;
-  const { eyeL, eyeW, eyeY } = plain.face;
+  const base = mark && COATS[fur!];
+  const { cx, eyeL, eyeW, eyeY, eyeH, cheekY = eyeY + eyeH } = plain.face;
   const frames = plain.frames.map((frame, i) => {
     const b = clone(frame);
     b.data.forEach((v, at) => {
       if (v !== 0 && v !== 1) return;
       const [x, y] = [at % b.w, Math.floor(at / b.w)];
-      const ear = v === 1 && y < 3 && Math.abs(x - plain.face.cx) > plain.face.cx - eyeL;
-      if (patch && x < eyeL + eyeW && y < eyeY) b.data[at] = TINTS[patch] ?? 1;
-      else if (mark) b.data[at] = mark({ v, x, y, ear, face: plain.face, h: b.h });
+      const ear = v === 1 && y < 3 && Math.abs(x - cx) > cx - eyeL;
+      if (patch && x < eyeL + eyeW && y < eyeY) b.data[at] = patch in COATS ? COATS[patch as Fur] + SHADE : 1;
+      else if (mark) b.data[at] = base! + mark({ v, x, y, ear, face: plain.face, h: b.h });
     });
+    if (mark) for (const x of [eyeL - 2, eyeL - 1]) for (const at of [x, 2 * cx - x]) b.data[cheekY * b.w + at] = CHEEK;
     plain.worn?.[i].forEach(([thing, x, y]) => stamp(b, thing, x, y));
     return b;
   });
-  const body = { ...plain, frames };
+  const body = { ...plain, frames, fur: base };
   coats.set(key, body);
   return body;
 }
 
 /** An adult's body. `secretForm` can be one that only a newer app knows. */
-export function adultBody(p: Pick<PetView, "form" | "secretForm" | "fur" | "patch">): Body {
+export function adultBody(p: Pick<PetView, "form" | "secretForm" | "fur" | "patch" | "greyPatch">): Body {
   const name = p.secretForm && p.secretForm in ADULTS ? p.secretForm : (p.form ?? "snuggly");
-  return coat(name, p.fur, p.patch);
+  return coat(name, p.fur, patchOf(p));
 }
 
 export const egg = bitmap([

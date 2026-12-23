@@ -123,6 +123,9 @@ pub enum Trait {
 pub struct TakesAfter {
     pub name: String,
     pub what: Trait,
+    /// The patch is the grey of an elder without a colour. `what` then says honey, which older versions of the server can read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grey: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -184,18 +187,19 @@ pub enum Fur {
 }
 
 impl Fur {
-    /// Each colour with its chance in percent.
-    const CHANCES: [(Fur, f64); 6] = [
-        (Fur::Honey, 26.0),
-        (Fur::Snow, 22.0),
-        (Fur::Cocoa, 22.0),
-        (Fur::Marmalade, 18.0),
-        (Fur::Cookie, 8.0),
-        (Fur::Midnight, 4.0),
+    /// Each colour with its chance in percent. None is the original look, from before there were colours.
+    const CHANCES: [(Option<Fur>, f64); 7] = [
+        (Some(Fur::Honey), 25.0),
+        (None, 1.0),
+        (Some(Fur::Snow), 22.0),
+        (Some(Fur::Cocoa), 22.0),
+        (Some(Fur::Marmalade), 18.0),
+        (Some(Fur::Cookie), 8.0),
+        (Some(Fur::Midnight), 4.0),
     ];
 
     /// `roll` is uniform in [0, 1).
-    fn pick(roll: f64) -> Fur {
+    fn pick(roll: f64) -> Option<Fur> {
         let mut left = roll * 100.0;
         for (fur, chance) in Fur::CHANCES {
             if left < chance {
@@ -203,7 +207,7 @@ impl Fur {
             }
             left -= chance;
         }
-        Fur::Honey
+        Some(Fur::Honey)
     }
 }
 
@@ -247,7 +251,7 @@ pub struct Pet {
     /// Shown instead of `form`, which stays what it would have been for older versions of the app.
     #[serde(default)]
     pub secret_form: Option<SecretForm>,
-    /// None for a pet from before there were colours, which looks like `Honey`.
+    /// None for the original look: a pet from before there were colours, or a very lucky egg.
     #[serde(default)]
     pub fur: Option<Fur>,
     pub fullness: f64,
@@ -473,7 +477,7 @@ impl Pet {
             stage: Stage::Egg,
             form: None,
             secret_form: None,
-            fur: Some(Fur::pick(roll)),
+            fur: Fur::pick(roll),
             fullness: 70.0,
             fun: 70.0,
             energy: 100.0,
@@ -543,7 +547,7 @@ impl Pet {
         let patch = elder.fur.unwrap_or(Fur::Honey);
         let ways: Vec<Trait> = [
             elder.favourite_food.filter(|_| elder.favourite_known).map(Trait::Food),
-            (self.fur != Some(patch)).then_some(Trait::Patch(patch)),
+            (self.fur != elder.fur).then_some(Trait::Patch(patch)),
             elder.form.map(Trait::Habit),
         ]
         .into_iter()
@@ -553,7 +557,8 @@ impl Pet {
         if let Trait::Food(food) = what {
             self.favourite_food = Some(food);
         }
-        self.takes_after = Some(TakesAfter { name: elder.name.clone(), what });
+        let grey = matches!(what, Trait::Patch(_)) && elder.fur.is_none();
+        self.takes_after = Some(TakesAfter { name: elder.name.clone(), what, grey });
     }
 
     /// The patch over its ear, once hatched.
@@ -562,6 +567,11 @@ impl Pet {
             Trait::Patch(fur) if self.stage != Stage::Egg => Some(fur),
             _ => None,
         }
+    }
+
+    /// Whether that patch is the grey of the original look.
+    pub fn grey_patch(&self) -> bool {
+        self.patch().is_some() && self.takes_after.as_ref().is_some_and(|t| t.grey)
     }
 
     /// The habit it has from someone in the Meadow, once it is old enough.
@@ -577,6 +587,7 @@ impl Pet {
         let (name, elder) = (&self.name, &self.takes_after.as_ref()?.name);
         if let Some(fur) = self.patch() {
             let colour = match fur {
+                _ if self.grey_patch() => "soft grey",
                 Fur::Honey => "honey-coloured",
                 Fur::Snow => "snow white",
                 Fur::Cocoa => "cocoa brown",
@@ -860,7 +871,7 @@ impl Pet {
                 self.favourite_known = true;
                 let food = self.favourite_food.unwrap().plural();
                 let elder = match &self.takes_after {
-                    Some(TakesAfter { name, what: Trait::Food(_) }) => format!(", just like {name}'s"),
+                    Some(TakesAfter { name, what: Trait::Food(_), .. }) => format!(", just like {name}'s"),
                     _ => String::new(),
                 };
                 outcome.discovery = Some(format!("found out {}'s favourite food is {food}{elder}!", self.name));
@@ -1240,10 +1251,21 @@ mod tests {
     #[test]
     fn colours_have_the_chances_they_say() {
         assert_eq!(Fur::CHANCES.iter().map(|(_, chance)| chance).sum::<f64>(), 100.0);
-        assert_eq!([0.0, 0.25, 0.27, 0.95, 0.97, 0.999].map(Fur::pick), {
+        assert_eq!([0.0, 0.249, 0.255, 0.265, 0.95, 0.97, 0.999].map(Fur::pick), {
             use Fur::*;
-            [Honey, Honey, Snow, Cookie, Midnight, Midnight]
+            [Some(Honey), Some(Honey), None, Some(Snow), Some(Cookie), Some(Midnight), Some(Midnight)]
         });
+        let originals = (0..10_000).filter(|i| Fur::pick((f64::from(*i) + 0.5) / 10_000.0).is_none()).count();
+        assert_eq!(originals, 100, "one egg in a hundred");
+    }
+
+    #[test]
+    fn an_egg_can_hatch_with_the_original_look() {
+        let mut p = Pet::new(noon(), 0.255);
+        p.find_egg(noon());
+        p.t(noon() + HATCH_AFTER);
+        assert_eq!((p.stage, p.fur), (Stage::Baby, None));
+        assert_eq!(serde_json::to_value(&p).unwrap()["fur"], serde_json::Value::Null, "nothing older servers can't read");
     }
 
     #[test]
@@ -1441,6 +1463,12 @@ mod tests {
         let (p, told) = raise(&elder, 0.99);
         assert_eq!((p.patch(), p.habit()), (None, Some(Form::Fluffy)));
         assert_eq!(told, ["Hammi likes to wash its face, just like Stella 💛"]);
+
+        // An elder without a colour gives its grey, stored as honey for older versions of the server.
+        elder.fur = None;
+        let (p, told) = raise(&elder, 0.5);
+        assert_eq!((p.patch(), p.grey_patch()), (Some(Fur::Honey), true));
+        assert_eq!(told, ["Hammi has a soft grey patch over one ear, the colour of Stella 💛"]);
 
         // Nothing to see in a patch of its own colour, and nobody tells what the elder's favourite would have been.
         (elder.fur, elder.favourite_known) = (Some(Fur::Snow), false);

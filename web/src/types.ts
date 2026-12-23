@@ -40,6 +40,8 @@ export type PetView = {
   fur: Fur | null;
   /** From someone in the Meadow, once it shows: a patch in this colour over one ear. */
   patch: Fur | null;
+  /** The patch is the grey of a pet without a colour; `patch` then names a colour for older versions of the app. */
+  greyPatch?: boolean;
   /** From someone in the Meadow, once it shows: the habit that goes with this form. */
   habit: Form | null;
   hatchesAt: string | null;
@@ -68,10 +70,10 @@ export type PetView = {
 };
 
 /** Someone from the Meadow, or a friend's pet: then `from` is what its household is called, `stage` is set and `id` is 0. */
-export type Visitor = Pick<PetView, "id" | "name" | "form" | "secretForm" | "fur" | "patch"> & { stage?: Stage; from?: string };
+export type Visitor = Pick<PetView, "id" | "name" | "form" | "secretForm" | "fur" | "patch" | "greyPatch"> & { stage?: Stage; from?: string };
 
 /** A pet that has hatched, now or before. */
-export type PetCard = Pick<PetView, "id" | "name" | "form" | "secretForm" | "fur" | "patch" | "favouriteFood"> & {
+export type PetCard = Pick<PetView, "id" | "name" | "form" | "secretForm" | "fur" | "patch" | "greyPatch" | "favouriteFood"> & {
   hatchedAt: string;
   /** When it moved to the Meadow; null for the pet at home. */
   movedAt: string | null;
