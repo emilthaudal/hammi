@@ -63,6 +63,8 @@ export type PetView = {
   eggOffered: boolean;
   /** Who is here right now. */
   visitor: Visitor | null;
+  /** A former pet that lives here too. It needs nothing. */
+  housemate: PetCard | null;
   /** The name of a visitor whose present nobody has opened yet. */
   presentFrom: string | null;
 };
@@ -77,7 +79,7 @@ export type PetCard = Pick<PetView, "id" | "name" | "form" | "secretForm" | "fur
   movedAt: string | null;
 };
 
-/** A former pet, living in the Meadow for good. */
+/** A former pet, living in the Meadow or at home as the housemate. */
 export type MeadowPet = PetCard & { movedAt: string };
 
 export type FoodId = "seeds" | "carrot" | "corn" | "sunflower" | "strawberry" | "peanut";

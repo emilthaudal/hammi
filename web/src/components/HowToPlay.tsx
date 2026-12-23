@@ -83,16 +83,21 @@ export function HowToPlay({ petName }: { petName: string }) {
           have to take it.
         </p>
         <p>
-          If you do want to raise it, tap the egg. {petName} then moves to <strong>the Meadow</strong> and is happy there
-          forever: never hungry, never sad. Your treasure box stays with you.
+          If you do want to raise it, tap the egg. {petName} can <strong>stay at home</strong> as its big sibling: all grown up,
+          always happy, and with nothing to look after. The buttons are for the little one. Tap <strong>Hug</strong> and the two
+          have a cuddle.
         </p>
-        <p>Tap the flower in the top corner to visit the Meadow, give out cuddles and read old diaries.</p>
+        <p>
+          A grown-up hamster can also live in <strong>the Meadow</strong>. Tap the flower in the top corner to visit, give out
+          cuddles and read old diaries. Whoever is there can <strong>come home</strong> whenever you like, and go out again. There's
+          room for one big sibling at home at a time.
+        </p>
         <p>
           Tap <strong>Decorate</strong> there to put your treasures in the grass. Drag them where you like, or take them back. They
           stay in your treasure box too.
         </p>
         <p>
-          A new hamster sometimes <strong>takes after</strong> someone in the Meadow: a favourite food, a patch of colour or a funny
+          A new hamster sometimes <strong>takes after</strong> one of the grown-ups: a favourite food, a patch of colour or a funny
           little habit.
         </p>
       </details>

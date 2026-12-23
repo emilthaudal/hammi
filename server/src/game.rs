@@ -618,7 +618,7 @@ impl Pet {
         visit.as_ref().filter(|v| !v.is_on(now) && !v.opened && self.stage != Stage::Egg)
     }
 
-    fn end_visit(&mut self, at: DateTime<Utc>) {
+    pub fn end_visit(&mut self, at: DateTime<Utc>) {
         for visit in [&mut self.visit, &mut self.friend_visit].into_iter().flatten() {
             visit.until = visit.until.min(at);
         }

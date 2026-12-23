@@ -1103,7 +1103,7 @@ async fn a_database_from_before_visitors_loads_unchanged() {
     let server = Server::start(&url, &[]).await;
     let token = "token-from-before";
     let state = server.get(token, "state").await;
-    for nothing in ["visitor", "presentFrom", "patch", "habit"] {
+    for nothing in ["visitor", "presentFrom", "patch", "habit", "housemate"] {
         assert_eq!(state[nothing], Value::Null, "{nothing}");
     }
     assert_eq!(server.post(token, "present", json!({})).await.0, 409);
@@ -2300,6 +2300,193 @@ async fn a_visitor_from_the_meadow_can_be_hugged_too() {
     assert_eq!((after, outings), (before, 0));
 }
 
+/// Someone who lives in the household's Meadow. Returns its id.
+async fn add_elder(pg: &PgPool, household: i64, name: &str) -> i64 {
+    let mut pet = live_pet();
+    pet["name"] = json!(name);
+    add_pet(pg, household, &pet, true).await;
+    sqlx::query_scalar("SELECT max(id) FROM pets WHERE household_id = $1").bind(household).fetch_one(pg).await.unwrap()
+}
+
+async fn housemate(pg: &PgPool, household: i64) -> Option<i64> {
+    let sql = "SELECT id FROM pets WHERE household_id = $1 AND housemate_since IS NOT NULL";
+    sqlx::query_scalar(sql).bind(household).fetch_optional(pg).await.unwrap()
+}
+
+/// The pet as it lives in production, 72 days old.
+#[tokio::test]
+async fn the_live_pet_can_stay_home_with_the_egg() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let household = add_household(&pg, "a", &live_pet()).await;
+    let token = server.login("a", "Emil").await;
+    server.post(&token, "action", json!({ "type": "clean" })).await;
+    assert_eq!(server.post(&token, "gift", json!({})).await.0, 200);
+    let before = server.get(&token, "state").await;
+    let treasures = server.get(&token, "treasures").await;
+    let (id, pet, _) = active_pet(&pg, household).await;
+
+    let (status, egg) = server.post(&token, "egg/start", json!({ "pet": id, "name": "Pip", "stays": true })).await;
+    assert_eq!((status, &egg["name"], &egg["stage"]), (StatusCode::OK, &json!("Pip"), &json!("egg")));
+    let nibbles = json!({
+        "id": id, "name": "Nibbles", "form": "chonky", "secretForm": null, "fur": null, "patch": null,
+        "hatchedAt": pet["hatched_at"], "movedAt": null, "favouriteFood": "strawberry"
+    });
+    assert_eq!(egg["housemate"], nibbles);
+    assert_eq!(egg["events"][0]["text"], "Emil found a little egg and named it Pip 🥚");
+
+    // The whole diary is still there, and says nothing of leaving.
+    let diary = server.get(&token, &format!("meadow/{id}")).await["events"].as_array().unwrap().clone();
+    assert_eq!(diary[0]["text"], "Emil found a little egg, and Nibbles is Pip's big sibling now 💛");
+    assert_eq!(&diary[1..], before["events"].as_array().unwrap());
+    assert_eq!(server.get(&token, "treasures").await, treasures);
+    let stored = async || -> (Value, Value, DateTime<Utc>) {
+        sqlx::query_as("SELECT pet, notify, moved_to_meadow_at FROM pets WHERE id = $1").bind(id).fetch_one(&pg).await.unwrap()
+    };
+    let frozen = stored().await;
+    for (key, value) in pet.as_object().unwrap().iter().filter(|(key, _)| !["last_tick", "fullness", "fun", "energy"].contains(&key.as_str())) {
+        assert_eq!(&frozen.0[key], value, "{key}");
+    }
+
+    // An older app looks for it in the Meadow, and in the album it is at home.
+    let meadow = server.get(&token, "meadow").await;
+    assert_eq!(meadow["pets"][0]["id"], id);
+    assert!(meadow["pets"][0]["movedAt"].is_string());
+    assert_eq!(server.get(&token, "album").await["pets"][0]["movedAt"], Value::Null);
+    assert_eq!(server.post(&token, "action", json!({ "type": "pet" })).await.0, 409, "an old app that doesn't say which pet");
+
+    // It stays exactly as it is while the little one lives on, also over a restart.
+    set_pet(&pg, household, json!({ "egg_found_at": Utc::now() - chrono::Duration::days(3), "last_tick": Utc::now() - chrono::Duration::days(3) })).await;
+    server.stop().await;
+    let server = Server::start(&url, &[]).await;
+    let state = server.get(&token, "state").await;
+    assert_eq!((&state["stage"], &state["housemate"]), (&json!("kid"), &nibbles));
+    server.post(&token, "action", json!({ "type": "clean", "pet": state["id"] })).await;
+    assert_eq!(stored().await, frozen);
+}
+
+#[tokio::test]
+async fn there_is_one_housemate_however_many_choose_at_once() {
+    let (url, pg) = database().await;
+    let servers = [Server::start(&url, &[]).await, Server::start(&url, &[]).await];
+    let home = add_household(&pg, "a", &live_pet()).await;
+    let other = add_household(&pg, "b", &live_pet()).await;
+    let elders = [add_elder(&pg, home, "Stella").await, add_elder(&pg, home, "Bingo").await];
+    let stranger = add_elder(&pg, other, "Ada").await;
+    let tokens = [servers[0].login("a", "Emil").await, servers[1].login("a", "Maja").await];
+    let nibbles = active_pet(&pg, home).await.0;
+    let rows = async || -> Value {
+        let sql = "SELECT jsonb_agg(jsonb_build_array(id, pet, moved_to_meadow_at) ORDER BY id) FROM pets WHERE moved_to_meadow_at IS NOT NULL";
+        sqlx::query_scalar(sql).fetch_one(&pg).await.unwrap()
+    };
+    let before = rows().await;
+    let post = |i: usize, path: &str, body: Value| {
+        reqwest::Client::new().post(format!("{}/api/{path}", servers[i % 2].base)).bearer_auth(&tokens[i % 2]).json(&body)
+    };
+    let ask = |i: usize, pet: Option<i64>, instead: Option<i64>| post(i, "housemate", json!({ "pet": pet, "insteadOf": instead }));
+
+    for nobody in [stranger, nibbles, -1] {
+        assert_eq!(ask(0, Some(nobody), None).send().await.unwrap().status(), 404);
+    }
+    // Two phones ask for different pets. Whoever asks for the same one again gets what they wanted.
+    let asked = |i: usize| ask(i, Some(elders[i % 2]), None);
+    assert_eq!(all_at_once(&pg, home, (0..6).map(asked).collect()).await, [200, 200, 200, 409, 409, 409]);
+    let first = housemate(&pg, home).await.unwrap();
+    let second = elders[usize::from(first == elders[0])];
+    // A swap and a walk to the Meadow at once.
+    let swap = vec![ask(0, Some(second), Some(first)), ask(1, None, Some(first))];
+    assert_eq!(all_at_once(&pg, home, swap).await, [200, 409]);
+    let now = housemate(&pg, home).await;
+    let refused = ask(0, Some(first), Some(-1)).send().await.unwrap();
+    assert_eq!(refused.status(), if now == Some(first) { 200 } else { 409 });
+    assert_eq!(ask(0, Some(second), now).send().await.unwrap().status(), 200);
+    assert_eq!(rows().await, before, "nobody changes from it");
+
+    // A new egg: the choice was made while someone else changed who lives here.
+    let egg = |i: usize, stays: bool, seen: i64| post(i, "egg", json!({ "pet": nibbles, "name": "Pip", "stays": stays, "housemate": seen }));
+    for stays in [true, false] {
+        assert_eq!(egg(0, stays, first).send().await.unwrap().status(), 409);
+    }
+    assert_eq!(all_at_once(&pg, home, vec![egg(0, true, second), egg(1, false, second)]).await, [200, 409]);
+    let housemate_now = housemate(&pg, home).await;
+    assert!([Some(nibbles), Some(second)].contains(&housemate_now));
+    let state = servers[0].get(&tokens[0], "state").await;
+    assert_eq!((&state["name"], &state["housemate"]["id"]), (&json!("Pip"), &json!(housemate_now)));
+
+    // An older app says nothing about it, and whoever lives at home stays.
+    set_pet(&pg, home, live_pet()).await;
+    assert_eq!(post(0, "egg", json!({ "pet": state["id"], "name": "Kit" })).send().await.unwrap().status(), 200);
+    assert_eq!(housemate(&pg, home).await, housemate_now);
+    assert_eq!(housemate(&pg, other).await, None);
+    assert_eq!(deadlocks(&pg).await, 0);
+}
+
+#[tokio::test]
+async fn a_hug_with_the_housemate_makes_happier_once_a_day() {
+    let (url, pg) = database().await;
+    let servers = [Server::start(&url, &[]).await, Server::start(&url, &[]).await];
+    let home = add_household(&pg, "a", &live_pet()).await;
+    let elders = [add_elder(&pg, home, "Stella").await, add_elder(&pg, home, "Bingo").await];
+    let token = servers[0].login("a", "Emil").await;
+    let pet = active_pet(&pg, home).await.0;
+    let post = |i: usize, path: &str, body: Value| {
+        reqwest::Client::new().post(format!("{}/api/{path}", servers[i % 2].base)).bearer_auth(&token).json(&body)
+    };
+    let hug = |i: usize| post(i, "hug", json!({ "pet": pet, "housemate": elders[0] }));
+    assert_eq!(hug(0).send().await.unwrap().status(), 409, "Stella is in the Meadow");
+    let come = post(0, "housemate", json!({ "pet": elders[0], "insteadOf": null }));
+    assert_eq!(come.send().await.unwrap().status(), 200);
+
+    let fun = async || active_pet(&pg, home).await.1["fun"].as_f64().unwrap();
+    set_pet(&pg, home, json!({ "fun": 50.0 })).await;
+    assert_eq!(all_at_once(&pg, home, (0..8).map(hug).collect()).await, [200; 8]);
+    assert!((59.0..=60.0).contains(&fun().await), "once, whoever taps");
+    // Nor with someone else on the same day.
+    let swap = post(0, "housemate", json!({ "pet": elders[1], "insteadOf": elders[0] }));
+    assert_eq!(swap.send().await.unwrap().status(), 200);
+    assert_eq!(hug(0).send().await.unwrap().status(), 409);
+    let other = post(1, "hug", json!({ "pet": pet, "housemate": elders[1] }));
+    assert_eq!(other.send().await.unwrap().status(), 200);
+    assert!((59.0..=60.0).contains(&fun().await));
+    assert_eq!(diary(&pg, home, "%hug%").await, [("Emil".into(), "Nibbles and Stella had a big hug 💛".into())]);
+
+    let back = post(0, "housemate", json!({ "pet": elders[0], "insteadOf": elders[1] }));
+    assert_eq!(back.send().await.unwrap().status(), 200);
+    sqlx::query("UPDATE pets SET hugged_on = hugged_on - 1").execute(&pg).await.unwrap();
+    assert_eq!(hug(1).send().await.unwrap().status(), 200);
+    assert!((69.0..=70.0).contains(&fun().await), "a new day");
+    for way in [json!({ "asleep": true, "napping": true, "energy": 40.0 }), json!({ "stage": "egg" })] {
+        set_pet(&pg, home, way.clone()).await;
+        assert_eq!(hug(0).send().await.unwrap().status(), 409, "{way}");
+    }
+}
+
+#[tokio::test]
+async fn a_housemate_does_not_visit() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let home = add_household(&pg, "a", &live_pet()).await;
+    let stella = add_elder(&pg, home, "Stella").await;
+    let token = server.login("a", "Emil").await;
+    let come = async || server.post(&token, "housemate", json!({ "pet": stella, "insteadOf": null })).await.1;
+    // On a visit when it is asked to come home, and sent on one by an older server after that.
+    for already_home in [false, true] {
+        let visit = json!({ "visitor": stella, "until": Utc::now() + chrono::Duration::hours(1), "opened": false });
+        set_pet(&pg, home, json!({ "visit": visit })).await;
+        let state = if already_home { server.get(&token, "state").await } else { come().await };
+        assert_eq!((&state["visitor"], &state["housemate"]["name"]), (&Value::Null, &json!("Stella")));
+        assert_eq!(state["presentFrom"], "Stella", "what it brought is still there");
+        assert_eq!(server.post(&token, "present", json!({})).await.0, 200);
+    }
+    set_pet(&pg, home, json!({ "visit": null })).await;
+    long_downtime(&pg, home).await;
+    assert_eq!(server.get(&token, "state").await["presentFrom"], Value::Null);
+    // From the Meadow it does.
+    assert_eq!(server.post(&token, "housemate", json!({ "pet": null, "insteadOf": stella })).await.1["housemate"], Value::Null);
+    long_downtime(&pg, home).await;
+    assert_eq!(server.get(&token, "state").await["presentFrom"], "Stella");
+}
+
 /// Every field that any endpoint returns about another household. Whoever adds one has to add it here, and think about it.
 #[tokio::test]
 async fn friends_see_only_a_name_a_look_and_a_household() {
@@ -2319,6 +2506,10 @@ async fn friends_see_only_a_name_a_look_and_a_household() {
     let own = friend_key(&pg, homes[0]).await;
     let expected = json!({ "key": own, "friends": [{ "id": id, "name": "Skovvejen" }], "requests": [], "ask": false });
     assert_eq!((&befriended, &server.get(&emil, "friends").await), (&expected, &expected));
+
+    // Who lives at home with Pip is nobody else's business.
+    let grandpa = add_elder(&pg, homes[1], "Grandpa").await;
+    assert_eq!(server.post(&berta, "housemate", json!({ "pet": grandpa, "insteadOf": null })).await.0, 200);
 
     // A real visit, not one that the test wrote, and made to last.
     long_downtime(&pg, homes[0]).await;
@@ -2349,7 +2540,7 @@ async fn friends_see_only_a_name_a_look_and_a_household() {
     assert_eq!(server.get(&emil, "meadow").await["pets"], json!([]));
     let start_key = server.get(&berta, "household").await["startKey"].as_str().unwrap().to_string();
     let seen = Value::from(seen).to_string();
-    for secret in ["Berta", "code-of-skovvejen", "77.7", "peanut", &start_key, &key] {
+    for secret in ["Berta", "Grandpa", "code-of-skovvejen", "77.7", "peanut", &start_key, &key] {
         assert!(!seen.contains(secret), "{secret} in {seen}");
     }
 
@@ -2399,16 +2590,18 @@ async fn friends_visiting_each_other_under_load_never_wait_forever() {
                            WHERE household_id = $1 AND until > now() - interval '90 days'";
                 let new = sqlx::query(sql).bind(me).execute(&pool).await.unwrap().rows_affected();
                 seen.fetch_add(new as usize, Ordering::Relaxed);
-                set_pet(&pool, me, json!({ "last_tick": Utc::now() - chrono::Duration::days(4) })).await;
+                set_pet(&pool, me, json!({ "last_tick": Utc::now() - chrono::Duration::days(4), "visit": null })).await;
                 time_to_go_home(&pool).await;
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
         });
         let pet = active_pet(&pg, homes[home]).await.0;
-        for i in 0..5 {
+        let elders = [add_elder(&pg, homes[home], "Stella").await, add_elder(&pg, homes[home], "Bingo").await];
+        for i in 0..8 {
             let (pool, calls, base, token) = (pg.clone(), calls.clone(), servers[(home + i) % 2].base.clone(), tokens[home].clone());
             tasks.spawn(async move {
                 let client = reqwest::Client::new();
+                let cuddle = format!("meadow/{}/cuddle", elders[0]);
                 while std::time::Instant::now() < end {
                     // Leaves the other tests some of the database.
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2417,6 +2610,9 @@ async fn friends_visiting_each_other_under_load_never_wait_forever() {
                         1 => ("action", json!({ "type": "clean" })),
                         2 => ("present", json!({})),
                         3 => ("friends", json!({ "key": friend_key(&pool, other).await })),
+                        4 => ("housemate", json!({ "pet": elders[rand::random_range(0..2)], "insteadOf": housemate(&pool, me).await })),
+                        5 => ("hug", json!({ "pet": pet, "housemate": housemate(&pool, me).await })),
+                        6 => (cuddle.as_str(), json!({})),
                         _ => {
                             let id: Option<String> =
                                 sqlx::query_scalar("SELECT id FROM friendships").fetch_optional(&pool).await.unwrap();

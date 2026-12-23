@@ -99,8 +99,9 @@ export const api = {
   /** Throws ApiError with status 409 when today's gift was already claimed, or `pet` has moved to the Meadow. */
   gift: (token: string, pet: number) => request<GiftResult>("/api/gift", { method: "POST", token, body: { pet, known: TREASURES.length } }),
 
-  /** Lets `pet` hug its visitor. Throws ApiError with status 409 when the visitor has just left. */
-  hug: (token: string, pet: number) => request<PetView>("/api/hug", { method: "POST", token, body: { pet } }),
+  /** Lets `pet` hug its visitor, or this housemate. Throws ApiError with status 409 when that one has just left. */
+  hug: (token: string, pet: number, housemate?: number) =>
+    request<PetView>("/api/hug", { method: "POST", token, body: { pet, housemate } }),
 
   /** Opens what a visitor left. Throws ApiError with status 409 when someone else already did. */
   openPresent: (token: string) => request<GiftResult>("/api/present", { method: "POST", token }),
@@ -110,9 +111,13 @@ export const api = {
   rename: (token: string, pet: number, name: string) =>
     request<PetView>("/api/rename", { method: "POST", token, body: { pet, name } }),
 
-  /** Moves `pet` to the Meadow and starts a new egg. Throws ApiError with status 409 when someone else just did. */
-  acceptEgg: (token: string, pet: number, name: string) =>
-    request<PetView>("/api/egg", { method: "POST", token, body: { pet, name } }),
+  /** Starts a new egg. `pet` stays at home with it, or moves to the Meadow. Throws ApiError with status 409 when someone else just did. */
+  acceptEgg: (token: string, pet: number, name: string, stays: boolean, housemate: number | null) =>
+    request<PetView>("/api/egg/start", { method: "POST", token, body: { pet, name, stays, housemate } }),
+
+  /** Who lives at home from now on, if anyone. Throws ApiError with status 409 when it isn't `insteadOf` who does now. */
+  changeHousemate: (token: string, pet: number | null, insteadOf: number | null) =>
+    request<PetView>("/api/housemate", { method: "POST", token, body: { pet, insteadOf } }),
 
   /** Everyone the household has raised, first one first. */
   album: (token: string) => request<{ pets: PetCard[] }>("/api/album", { token }),

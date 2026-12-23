@@ -34,6 +34,9 @@ pub fn router(state: Shared) -> Router {
         .route("/api/hug", post(hug))
         .route("/api/treasures", get(treasures))
         .route("/api/egg", post(accept_egg))
+        // An older server would overlook `stays` in the one above, and must refuse this instead.
+        .route("/api/egg/start", post(accept_egg))
+        .route("/api/housemate", post(change_housemate))
         .route("/api/album", get(album))
         .route("/api/meadow", get(meadow))
         .route("/api/meadow/{id}", get(meadow_diary))
@@ -136,6 +139,8 @@ pub struct PetView {
     egg_offered: bool,
     /// Who is here right now.
     visitor: Option<Visitor>,
+    /// A former pet that lives here too. Older versions of the app don't know it, and find it in the Meadow.
+    housemate: Option<PetCard>,
     /// The name of a visitor whose present is still waiting for someone to open it.
     present_from: Option<String>,
 }
@@ -165,12 +170,17 @@ async fn view(w: &mut World, member_id: i64) -> ApiResult<PetView> {
         Some(id) => pet_card(id, w.elder(id).await?, None).map(Visitor::FromMeadow),
         None => w.guest.clone().filter(|_| w.pet.friend_is_here(w.now)).map(|guest| Visitor::Friend { id: 0, guest }),
     };
+    let housemate = match w.housemate {
+        Some(id) => pet_card(id, w.elder(id).await?, None),
+        None => None,
+    };
     let present_from = w.present_from().await?;
     let (p, now) = (&w.pet, w.now);
     Ok(PetView {
         id: w.pet_id,
         egg_offered: p.offers_egg(now),
         visitor,
+        housemate,
         present_from,
         wish: p.wish.map(|w| w.kind),
         favourite_food: p.favourite_food.filter(|_| p.favourite_known),
@@ -406,7 +416,7 @@ struct ActionReq {
     pet: Option<i64>,
 }
 
-/// Refuse something meant for a pet that has moved to the Meadow since. Without an id there is no telling,
+/// Refuse something meant for a pet that has made room for a new egg since. Without an id there is no telling,
 /// so once a pet has moved that is refused too.
 fn check_pet(w: &World, meant: Option<i64>) -> ApiResult<()> {
     let stale = match meant {
@@ -511,13 +521,21 @@ async fn open_present(State(s): State<Shared>, who: Member) -> ApiResult<Json<Gi
 struct HugReq {
     /// The pet that gives the hug.
     pet: i64,
+    /// The housemate that gets it, or else it is for the visitor.
+    housemate: Option<i64>,
 }
 
-/// Let the pet hug its visitor.
+/// Let the pet hug its visitor or its housemate.
 async fn hug(State(s): State<Shared>, who: Member, Json(req): Json<HugReq>) -> ApiResult<Json<PetView>> {
     let mut w = open_world(&s, who.household_id).await?;
     check_pet(&w, Some(req.pet))?;
-    if !w.hug(&who.name).await? {
+    if let Some(housemate) = req.housemate {
+        check_housemate(&w, req.housemate)?;
+        if w.pet.stage == Stage::Egg || w.pet.asleep {
+            return Err(conflict(format!("Shh, let {} sleep a little longer.", w.pet.name)));
+        }
+        w.hug_housemate(&who.name, housemate).await?;
+    } else if !w.hug(&who.name).await? {
         return Err(conflict("Your visitor just went home."));
     }
     let state = view(&mut w, who.id).await?;
@@ -536,13 +554,26 @@ async fn treasures(State(s): State<Shared>, who: Member) -> ApiResult<Json<Treas
 
 #[derive(Deserialize)]
 struct EggReq {
-    /// The pet that moves to the Meadow.
+    /// The pet that is all grown up.
     pet: i64,
     /// The new pet's name.
     name: String,
+    /// Whether the grown-up pet stays as the housemate. Older versions of the app only know the Meadow.
+    #[serde(default)]
+    stays: bool,
+    /// The housemate that the app showed, if any.
+    housemate: Option<i64>,
 }
 
-/// Accept the new egg: the pet moves to the Meadow and the egg takes its place.
+/// Refuse a choice about the housemate that was made while someone else changed it.
+fn check_housemate(w: &World, seen: Option<i64>) -> ApiResult<()> {
+    if w.housemate != seen {
+        return Err(conflict("Someone just changed who lives at home. Have another look."));
+    }
+    Ok(())
+}
+
+/// Accept the new egg. The pet stays as its housemate, or moves to the Meadow, where any housemate then stays at home.
 async fn accept_egg(State(s): State<Shared>, who: Member, Json(req): Json<EggReq>) -> ApiResult<Json<PetView>> {
     let name = clean_name("name", &req.name, PET_NAME_MAX)?;
     let mut w = open_world(&s, who.household_id).await?;
@@ -550,7 +581,34 @@ async fn accept_egg(State(s): State<Shared>, who: Member, Json(req): Json<EggReq
     if !w.pet.offers_egg(w.now) {
         return Err(conflict("There's no new egg yet."));
     }
-    w.move_to_meadow(&who.name, name).await?;
+    if req.stays || req.housemate.is_some() {
+        check_housemate(&w, req.housemate)?;
+    }
+    w.start_egg(&who.name, name, req.stays).await?;
+    let state = view(&mut w, who.id).await?;
+    w.commit().await?;
+    Ok(Json(state))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HousemateReq {
+    /// Who lives at home from now on. Null for nobody.
+    pet: Option<i64>,
+    /// Who does now, as far as the app knows.
+    instead_of: Option<i64>,
+}
+
+/// Ask a pet to come home from the Meadow, or let the housemate go there. Asking for what is already so changes nothing.
+async fn change_housemate(State(s): State<Shared>, who: Member, Json(req): Json<HousemateReq>) -> ApiResult<Json<PetView>> {
+    let mut w = open_world(&s, who.household_id).await?;
+    if req.pet != w.housemate {
+        if req.pet.is_some_and(|id| !w.knows(id)) {
+            return Err(nobody_there());
+        }
+        check_housemate(&w, req.instead_of)?;
+        w.change_housemate(&who.name, req.pet).await?;
+    }
     let state = view(&mut w, who.id).await?;
     w.commit().await?;
     Ok(Json(state))
@@ -576,9 +634,10 @@ struct PetsRes {
     pets: Vec<PetCard>,
 }
 
-async fn hatched_pets(s: &Shared, who: &Member) -> ApiResult<impl Iterator<Item = PetCard>> {
+/// Each with whether it is the housemate.
+async fn hatched_pets(s: &Shared, who: &Member) -> ApiResult<impl Iterator<Item = (PetCard, bool)>> {
     let pets = db::pets(&s.pool, who.household_id).await?;
-    Ok(pets.into_iter().filter_map(|(id, sqlx::types::Json(p), moved_at)| pet_card(id, p, moved_at)))
+    Ok(pets.into_iter().filter_map(|(id, sqlx::types::Json(p), moved_at, at_home)| Some((pet_card(id, p, moved_at)?, at_home))))
 }
 
 /// None for an egg.
@@ -598,18 +657,20 @@ fn pet_card(id: i64, p: Pet, moved_at: Option<DateTime<Utc>>) -> Option<PetCard>
 
 /// Everyone the household has raised. The app works out the forms and colours it has seen from this.
 async fn album(State(s): State<Shared>, who: Member) -> ApiResult<Json<PetsRes>> {
-    Ok(Json(PetsRes { pets: hatched_pets(&s, &who).await?.collect() }))
+    let pets = hatched_pets(&s, &who).await?;
+    Ok(Json(PetsRes { pets: pets.map(|(p, at_home)| PetCard { moved_at: p.moved_at.filter(|_| !at_home), ..p }).collect() }))
 }
 
 #[derive(Serialize)]
 struct MeadowRes {
+    /// The housemate too, or an older version of the app would miss it.
     pets: Vec<PetCard>,
     decorations: Vec<Decoration>,
 }
 
 async fn meadow(State(s): State<Shared>, who: Member) -> ApiResult<Json<MeadowRes>> {
     Ok(Json(MeadowRes {
-        pets: hatched_pets(&s, &who).await?.filter(|p| p.moved_at.is_some()).collect(),
+        pets: hatched_pets(&s, &who).await?.map(|(p, _)| p).filter(|p| p.moved_at.is_some()).collect(),
         decorations: db::decorations(&s.pool, who.household_id).await?,
     }))
 }
@@ -653,10 +714,14 @@ async fn meadow_diary(State(s): State<Shared>, who: Member, Path(id): Path<i64>)
     Ok(Json(Diary { events: db::meadow_diary(&s.pool, who.household_id, id).await? }))
 }
 
+fn nobody_there() -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, "nobody like that in your Meadow".into())
+}
+
 async fn meadow_cuddle(State(s): State<Shared>, who: Member, Path(id): Path<i64>) -> ApiResult<Json<Diary>> {
     let _turn = turn(&s, who.household_id).await?;
     let events = db::meadow_cuddle(&s.pool, &s.clock, &who, id).await?;
-    let events = events.ok_or(ApiError(StatusCode::NOT_FOUND, "nobody like that in your Meadow".into()))?;
+    let events = events.ok_or_else(nobody_there)?;
     Ok(Json(Diary { events }))
 }
 

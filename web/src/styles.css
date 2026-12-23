@@ -184,7 +184,54 @@ h2 {
 .egg-step svg {
   width: 56px;
   height: 64px;
-  margin: auto;
+  margin: auto auto 12px;
+}
+
+/* Where the grown-up pet lives. */
+.homes {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.homes label {
+  display: flex;
+  gap: 12px;
+  min-height: 44px;
+  padding: 12px;
+  border: 2px solid var(--field-edge);
+  border-radius: 12px;
+  background: var(--field);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.homes label:has(:checked) {
+  border-color: var(--accent);
+}
+
+.homes label:has(:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.homes input {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 1px 0 0;
+  accent-color: var(--accent);
+  outline: none;
+}
+
+.homes strong,
+.homes .muted {
+  display: block;
+}
+
+.homes .muted {
+  margin-top: 2px;
+  font-size: 0.85rem;
 }
 
 .egg-line svg {

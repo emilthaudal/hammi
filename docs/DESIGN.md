@@ -1,6 +1,6 @@
 # Hammi design
 
-Hammi is a pet hamster inspired by the physical Tamagotchi, built as an installable web app (PWA). Each household looks after one pet at a time: everyone who signs in with the household's code shares it, on any device. Its former pets live in the Meadow.
+Hammi is a pet hamster inspired by the physical Tamagotchi, built as an installable web app (PWA). Each household looks after one pet at a time: everyone who signs in with the household's code shares it, on any device. A grown-up pet stays home as its big sibling when a new egg comes, or lives in the Meadow.
 
 The game is gentle. Neglect only makes Hammi sad; it never dies, gets sick or runs away, and a sad Hammi cheers up as soon as someone cares for it again. Every adult form is a good outcome.
 
@@ -23,7 +23,7 @@ Deployed as one Railway service from the root `Dockerfile`, plus a Postgres data
 
 ### Data
 
-The schema is in `server/migrations` and is applied at startup. A **household** has a name, a `code`, a `start_key`, a time zone and special days. **Members** are the names people signed in with; a name that differs only in capitals or surrounding spaces is the same member. ("Emil" and "emil" from the SQLite days are still two: the exact spelling wins.) **Sessions** store only the sha256 of the token. A household has one active **pet**: the simulation state is JSON, and its **events** (the diary) are trimmed to the newest 200. Pets with `moved_to_meadow_at` set live in the Meadow (see New eggs and the Meadow); a partial unique index allows only one without it per household. **Gifts** belong to a member; **treasures**, **decorations** and **push subscriptions** to the household. Every query is limited to the caller's household.
+The schema is in `server/migrations` and is applied at startup. A **household** has a name, a `code`, a `start_key`, a time zone and special days. **Members** are the names people signed in with; a name that differs only in capitals or surrounding spaces is the same member. ("Emil" and "emil" from the SQLite days are still two: the exact spelling wins.) **Sessions** store only the sha256 of the token. A household has one active **pet**: the simulation state is JSON, and its **events** (the diary) are trimmed to the newest 200. Pets with `moved_to_meadow_at` set are all grown up and live in the Meadow, or at home when `housemate_since` is set too (see New eggs and the Meadow); partial unique indexes allow only one pet without the first, and one with the second, per household. **Gifts** belong to a member; **treasures**, **decorations** and **push subscriptions** to the household. Every query is limited to the caller's household.
 
 ### First start
 
@@ -171,17 +171,30 @@ When a pet is the household's first of its form, each phone that opens the app b
 
 The diary line ("A new egg turned up beside Hammi 🥚") and the push come from crossing 14 days within a tick step, not from anything stored, so a pet that was already older when this shipped gets the egg without either.
 
-**Accepting** takes a name (1–16 characters, nothing filled in) and a confirm step that names the pet that moves, because it moves for the whole household. One transaction, under the pet row's lock, sets `moved_to_meadow_at`, inserts the new pet and writes a diary line for both. The new egg counts as found, so it hatches after 5 minutes. On the confirm step only a press that began at least 600 ms after it appeared counts, and a press that came too soon starts the wait again, so tapping on after Continue or holding Enter can't move the pet. Both steps share the same rows, so the sheet keeps its size: "Not yet" takes the place of Continue, and "Yes" is never where Continue was. If the answer to accepting gets lost, the app looks up the state and shows the farewell if the pet did move. `POST /api/egg` names the pet it is about: of two people accepting at once, the second gets a friendly 409 and sees the new egg.
+**Accepting** takes a name (1–16 characters, nothing filled in), and then asks where the grown-up pet should live: **Stay here with the little one** (first, and chosen already) or **Move to the Meadow**. When someone already lives at home with it, the question is which of the two stays, the one who lives there now chosen already; the other lives in the Meadow. One transaction, under the pet row's lock, sets `moved_to_meadow_at` (and `housemate_since` for the one who stays), inserts the new pet and writes a diary line for both. The new egg counts as found, so it hatches after 5 minutes. On the second step only a press that began at least 600 ms after it appeared counts, and a press that came too soon starts the wait again, so tapping on after Continue or holding Enter can't answer it. Both steps share the same rows, so the sheet keeps its size: "Not yet" takes the place of Continue, and the button that starts the egg is never where Continue was. If the answer to accepting gets lost, the app looks up the state and shows what came of it. The request names the pet it is about and the housemate the app showed: of two people choosing at once, the second gets a friendly 409. Older apps send `POST /api/egg`, which knows only the Meadow, and is what their screen says. The app itself uses `POST /api/egg/start`, so that an older server that is still running refuses it instead of overlooking `stays`.
 
-**The farewell.** Every phone that has the app open sees the old pet hop, walk off to the right as the Meadow slides in, and then the new egg. About 6 seconds, happy rather than sad. With reduced motion the pet stands still beside a heart instead.
+**The farewell** is only for a pet that goes to the Meadow. Every phone that has the app open sees it hop, walk off to the right as the Meadow slides in, and then the new egg. About 6 seconds, happy rather than sad. With reduced motion the pet stands still beside a heart instead.
 
-**The Meadow** opens from the flower in the top left corner. Pets there are frozen: never ticked, no needs, no notifications, always happy, and nothing changes or deletes them. Cuddles only add diary lines (merged as usual), and their diary is never trimmed (the app shows its newest 500 lines). The scene is a wider LCD that scrolls sideways once it is crowded, with pets at three depths pottering about; from 21 to 7 by the device's clock they sleep in the grass. Tapping a pet, or its name below, shows its form, colour, dates, age when it moved, favourite food if known, a Cuddle button and its diary.
+### The housemate
+
+The words and pictures never say goodbye here: the family grows, and the grown-up pet becomes a big sibling. There is one housemate at a time.
+
+- **On the LCD** it potters about on the right, in its own looks, while the little one keeps to the left. It sits by an egg with an arm around it, and sleeps under its own blanket when the little one sleeps. Presents, the egg, the cake and food come first: with little room it peeks in from the side. While a visitor is here it steps out of view, and comes back afterwards. Below the device one line says who it is.
+- **It needs nothing.** It is frozen like the pets in the Meadow: never ticked, always happy, no notifications. The buttons, stats, badges and thought bubbles are the little one's.
+- **A hug** has a button like the visitor's, and a tap on the housemate does the same. The first one of the local day gives the little one 10 fun and a diary line, whoever the housemate is (`hugged_on`, a column because an older server would drop it from the pet's JSON); after that it only plays the animation. Nothing says that a hug was missed. An egg or a sleeping pet can't be hugged.
+- **Coming and going.** In the Meadow anyone can be asked to **Come home**, and the housemate can **Go out to the Meadow**, any time and as often as anyone likes. When someone lives at home already the two swap, and the card says so before. The request names who the app thinks lives at home, so of two people choosing at once the second gets a 409, unless they chose the same. Both diaries get a line, and there is no push.
+- **Visits.** The housemate doesn't visit from the Meadow. Asking a visitor to come home ends its visit, and its present stays. New eggs can take after it.
+- **An older server** sees a pet in the Meadow with a column it doesn't know, so running side by side or going back loses nothing. The Meadow's API lists the housemate too, for older apps. Friends learn nothing about it.
+
+### The Meadow
+
+**The Meadow** opens from the flower in the top left corner. Pets there are frozen: never ticked, no needs, no notifications, always happy, and nothing changes or deletes them. Cuddles only add diary lines (merged as usual), and their diary is never trimmed (the app shows its newest 500 lines). The scene is a wider LCD that scrolls sideways once it is crowded, with pets at three depths pottering about; from 21 to 7 by the device's clock they sleep in the grass. Tapping a pet, or its name below, shows its form, colour, dates, age when it moved, favourite food if known, its diary, and buttons for a cuddle and to come home. The housemate's name is there too, for its diary and to let it go out.
 
 **What carries over:** the treasure box, and the daily gift, which stays one per member per day even with a new pet. Birthdays, special days, wishes and notifications follow the current pet.
 
 ### Family traits
 
-An egg laid when a pet moves to the Meadow has a 60% chance of taking after someone who lives there, picked at random (`takes_after` in the pet's JSON). It is one small thing, only for looks and fun, never a stat:
+An egg laid when a pet makes room for it has a 60% chance of taking after one of the household's grown-ups, in the Meadow or at home, picked at random (`takes_after` in the pet's JSON). It is one small thing, only for looks and fun, never a stat:
 
 | Trait | When the elder has it | Shows |
 |---|---|---|
@@ -217,7 +230,7 @@ A treasure never leaves the treasure box: `decorations` only says where it stand
 
 ## Actions
 
-All actions are `POST /api/action` with `{ "type": ..., ... }`. `pet` is the id of the pet the action is meant for; if that one has moved to the Meadow the answer is 409 and the new egg is left alone. Without `pet` (older versions of the app) the action goes to the current pet as long as no pet of the household has moved to the Meadow; after that it is 409 too, so an old app never touches a pet it doesn't know about. Reopening it loads the new version. Each returns the new state plus a `reaction` the client animates.
+All actions are `POST /api/action` with `{ "type": ..., ... }`. `pet` is the id of the pet the action is meant for; if that one has made room for a new egg the answer is 409 and the new egg is left alone. Without `pet` (older versions of the app) the action goes to the current pet as long as it is the household's first; after that it is 409 too, so an old app never touches a pet it doesn't know about. Reopening it loads the new version. Each returns the new state plus a `reaction` the client animates.
 
 | `type` | Effect | Reactions | Allowed while asleep |
 |---|---|---|---|
@@ -307,15 +320,17 @@ POST   /api/start           { key, token, household, name, egg, tz } → { token
 GET    /api/household       → { name, code, startKey }
 POST   /api/household       { name } → { name, code, startKey }                  renames the household, 1–32 chars
 GET    /api/state           → PetView
-POST   /api/action          { type, pet?, won?, game?, food? } → { state: PetView, reaction }  409 if `pet` has moved to the Meadow
+POST   /api/action          { type, pet?, won?, game?, food? } → { state: PetView, reaction }  409 if `pet` has made room for a new egg
 POST   /api/gift            { pet?, known? } → { item, isNew, state: PetView } 409 if already claimed today, or as for action
-POST   /api/hug             { pet } → PetView                          hugs the visitor; 409 if nobody is here (any more), or as for action
+POST   /api/hug             { pet, housemate? } → PetView              hugs the visitor, or the housemate with this id; 409 if that one isn't here (any more), or as for action
 POST   /api/present         → { item, isNew, state: PetView }          a visitor's present; 409 if there is none (any more)
-GET    /api/album           → { pets: { id, name, form, secretForm, fur, patch, hatchedAt, movedAt, favouriteFood }[] }  every hatched pet, first one first; movedAt is null for the one at home
+GET    /api/album           → { pets: { id, name, form, secretForm, fur, patch, hatchedAt, movedAt, favouriteFood }[] }  every hatched pet, first one first; movedAt is null for those at home
 GET    /api/treasures       → { items: { item, count, firstFoundBy, firstFoundAt }[] }  found items only
 POST   /api/rename          { name, pet? } → PetView                   1–16 chars, not only invisible ones; 409 as for action
-POST   /api/egg             { pet, name } → PetView                    `pet` moves to the Meadow; 409 if it already has, or no egg is offered
-GET    /api/meadow          → { pets, decorations: { item, x, y }[] }  pets as in the album, but only those in the Meadow; x and y are 0–1000
+POST   /api/egg/start       { pet, name, stays, housemate } → PetView  a new egg; `pet` stays as the housemate or moves to the Meadow; 409 if it already has, no egg is offered, or `housemate` isn't who lives at home (null for nobody)
+POST   /api/egg             { pet, name } → PetView                    the same for older apps: `pet` moves to the Meadow
+POST   /api/housemate       { pet, insteadOf } → PetView               who lives at home from now on, null for nobody; 409 if `insteadOf` isn't who does now, 404 if this household has no such former pet
+GET    /api/meadow          → { pets, decorations: { item, x, y }[] }  pets as in the album, but only former ones, the housemate too; x and y are 0–1000
 POST   /api/decorate        { item, at: [x, y] | null } → { decorations }  places, moves or (null) takes back; 404 if the household doesn't have the treasure
 GET    /api/meadow/{id}     → { events }                               the newest 500 diary lines, newest first
 POST   /api/meadow/{id}/cuddle → { events }                            404 if this household has no such pet there
@@ -359,6 +374,7 @@ type PetView = {
   favouriteFood: "seeds" | "carrot" | "corn" | "sunflower" | "strawberry" | "peanut" | null; // once discovered
   eggOffered: boolean;        // a new egg is waiting
   visitor: (a pet as in the album) | { id: 0, name, from, stage, form, secretForm, fur, patch } | null; // here right now, from the Meadow or a friend; `from` is the friend's household
+  housemate: (a pet as in the album) | null; // a former pet that lives here too
   presentFrom: string | null; // the name of the visitor whose present is waiting
 };
 ```
