@@ -62,6 +62,8 @@ export function GameScreen({ session, onLogout }: Props) {
   const [inMeadow, setInMeadow] = useState(false);
   /** The name of a pet that just moved to the Meadow. */
   const [moved, setMoved] = useState<string | null>(null);
+  /** The name of a pet that just became a big sibling. */
+  const [sibling, setSibling] = useState<string | null>(null);
   /** Set for a while when the pet is the household's first of its form. */
   const [firstForm, setFirstForm] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -98,7 +100,9 @@ export function GameScreen({ session, onLogout }: Props) {
       // An answer from before the pet moved to the Meadow, arriving late.
       if (last && state.id < last.id) return;
       if (last && state.id > last.id) {
-        setMoved(last.name);
+        const stayed = state.housemate?.id === last.id;
+        setSibling(stayed ? last.name : null);
+        setMoved(stayed ? (last.housemate?.name ?? null) : last.name);
         setFirstForm(false);
         setShowEgg(false);
         setGift(null);
@@ -148,14 +152,15 @@ export function GameScreen({ session, onLogout }: Props) {
   }, [session.token, showSettings]);
 
   useEffect(() => {
-    if (!gift && !moved && !firstForm) return;
+    if (!gift && !moved && !sibling && !firstForm) return;
     const id = setTimeout(() => {
       setGift(null);
       setMoved(null);
+      setSibling(null);
       setFirstForm(false);
     }, NEWS_MS);
     return () => clearTimeout(id);
-  }, [gift, moved, firstForm]);
+  }, [gift, moved, sibling, firstForm]);
 
   const newAdult = pet?.stage === "adult" && pet.ageDays < NEW_FORM_DAYS ? pet.id : null;
   useEffect(() => {
@@ -196,11 +201,11 @@ export function GameScreen({ session, onLogout }: Props) {
     [scene, session.token, fail, update, refresh],
   );
 
-  const hug = async () => {
+  const hug = async (housemate?: number) => {
     if (busy.current || !pet || scene.mode === "game") return;
     busy.current = true;
     try {
-      const state = await api.hug(session.token, pet.id);
+      const state = await api.hug(session.token, pet.id, housemate);
       update(state);
       scene.setMode("idle");
       scene.react("hug");
@@ -240,9 +245,21 @@ export function GameScreen({ session, onLogout }: Props) {
     }
   }, [scene, session.token, fail, update, refresh]);
 
-  const acceptEgg = async (petId: number, name: string): Promise<string | null> => {
+  /** Returns what went wrong, if anything. */
+  const changeHousemate = async (id: number | null): Promise<string | null> => {
     try {
-      update(await api.acceptEgg(session.token, petId, name));
+      update(await api.changeHousemate(session.token, id, pet?.housemate?.id ?? null));
+      return null;
+    } catch (e) {
+      if (e instanceof UnauthorizedError) onLogout();
+      else await api.state(session.token).then(update, () => undefined);
+      return refusal(e) ?? "Couldn't reach home. Try again in a moment.";
+    }
+  };
+
+  const acceptEgg = async (petId: number, name: string, stays: boolean): Promise<string | null> => {
+    try {
+      update(await api.acceptEgg(session.token, petId, name, stays, pet?.housemate?.id ?? null));
     } catch (e) {
       if (e instanceof UnauthorizedError) onLogout();
       else if (e instanceof ApiError && e.status === 409) {
@@ -250,7 +267,7 @@ export function GameScreen({ session, onLogout }: Props) {
         await refresh();
         setToast(e.message);
       } else {
-        // The answer can get lost after the pet moved. Then the new state brings the farewell and closes the sheet.
+        // The answer can get lost after the egg started. Then the new state shows it and closes the sheet.
         await api.state(session.token).then(update, () => undefined);
         if (latestPet.current?.id === petId) return refusal(e) ?? "Couldn't start the egg. Try again in a moment.";
       }
@@ -298,6 +315,7 @@ export function GameScreen({ session, onLogout }: Props) {
     if (scene.mode === "stats") return scene.nextStatsPage(false) || scene.setMode("idle");
     if (scene.hitsPresent(fx, fy)) return openGift();
     if (scene.hitsEgg(fx, fy)) return setShowEgg(true);
+    if (scene.hitsHousemate(fx, fy)) return hug(pet?.housemate?.id);
     if (pet) act(pet.id, "pet");
   };
 
@@ -372,7 +390,17 @@ export function GameScreen({ session, onLogout }: Props) {
       : null;
 
   if (inMeadow)
-    return <Meadow token={session.token} petName={petName} away={pet?.visitor?.id} onClose={leaveMeadow} onUnauthorized={onLogout} />;
+    return (
+      <Meadow
+        token={session.token}
+        petName={petName}
+        away={pet?.visitor?.id}
+        housemate={pet?.housemate ?? undefined}
+        onHousemate={changeHousemate}
+        onClose={leaveMeadow}
+        onUnauthorized={onLogout}
+      />
+    );
 
   return (
     <main className="game">
@@ -415,9 +443,14 @@ export function GameScreen({ session, onLogout }: Props) {
             for your household's code and invite link. The code gets you back in on another device.
           </p>
         )}
+        {sibling && (
+          <p className="gift-result">
+            {sibling} is a big sibling now!
+          </p>
+        )}
         {moved && (
           <p className="gift-result">
-            {moved} is on the way to the Meadow.{" "}
+            {moved} is in the Meadow, and can come home whenever you like.{" "}
             <button type="button" className="link inline" onClick={() => setInMeadow(true)}>
               Visit
             </button>
@@ -444,10 +477,32 @@ export function GameScreen({ session, onLogout }: Props) {
                 " is visiting from the Meadow"
               )}
             </p>
-            <button type="button" className="chip hug" aria-label={`Hug ${pet.visitor.name}`} onClick={hug}>
+            <button type="button" className="chip hug" aria-label={`Hug ${pet.visitor.name}`} onClick={() => hug()}>
               <PixelArt rows={HEART_ROWS} />
               Hug
             </button>
+          </div>
+        )}
+        {pet?.housemate && (
+          <div className="visit">
+            <p className="caption">
+              <bdi>{pet.housemate.name}</bdi>
+              {pet.stage === "egg"
+                ? " is keeping the egg warm"
+                : pet.asleep
+                  ? " is having a nap too"
+                  : pet.visitor
+                    ? " is making room for the visit"
+                    : pet.stage === "adult"
+                      ? " lives here too, on the right"
+                      : " lives here too"}
+            </p>
+            {pet.stage !== "egg" && !pet.asleep && !pet.visitor && (
+              <button type="button" className="chip hug" aria-label={`Hug ${pet.housemate.name}`} onClick={() => hug(pet.housemate!.id)}>
+                <PixelArt rows={HEART_ROWS} />
+                Hug
+              </button>
+            )}
           </div>
         )}
         {gift ? (
@@ -502,7 +557,13 @@ export function GameScreen({ session, onLogout }: Props) {
         <TreasureBox token={session.token} petName={petName} onClose={() => setPanel(null)} onUnauthorized={onLogout} />
       )}
       {showEgg && pet?.eggOffered && (
-        <EggSheet petName={petName} onAccept={(name) => acceptEgg(pet.id, name)} onClose={closeEgg} />
+        <EggSheet
+          key={pet.housemate?.id}
+          petName={petName}
+          housemate={pet.housemate?.name}
+          onAccept={(name, stays) => acceptEgg(pet.id, name, stays)}
+          onClose={closeEgg}
+        />
       )}
       {asking && (
         <AskSheet

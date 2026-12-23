@@ -30,6 +30,7 @@ const DEMO: PetView = {
   favouriteFood: null,
   eggOffered: false,
   visitor: null,
+  housemate: null,
   presentFrom: null,
 };
 

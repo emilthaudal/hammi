@@ -6,20 +6,31 @@ import { formOf } from "../game/looks";
 import { MeadowScene } from "../game/meadow";
 import { TREASURES } from "../game/treasures";
 import { DATES } from "../time";
-import type { MeadowPet, PetEvent, TreasureId } from "../types";
+import type { MeadowPet, PetCard, PetEvent, TreasureId } from "../types";
 import { PixelArt } from "./Icons";
 import { DiaryList } from "./LogPanel";
 import { DecorationHandle, MeadowLcd } from "./MeadowLcd";
 import { Sheet } from "./Sheet";
 import { useDecorations } from "./useDecorations";
 
-/** `away` is the pet that is out visiting. */
-type Props = { token: string; petName: string; away?: number; onClose: () => void; onUnauthorized: () => void };
+type Props = {
+  token: string;
+  petName: string;
+  /** The pet that is out visiting. */
+  away?: number;
+  /** The one that lives at home. */
+  housemate?: Pick<PetCard, "id" | "name">;
+  /** Lets this one live at home instead, or nobody. Returns what went wrong, if anything. */
+  onHousemate: (id: number | null) => Promise<string | null>;
+  onClose: () => void;
+  onUnauthorized: () => void;
+};
 
 const OFFLINE = "Couldn't reach the Meadow. Try again in a moment.";
 
 /** Where the household's former pets live. */
-export function Meadow({ token, petName, away, onClose, onUnauthorized }: Props) {
+export function Meadow({ token, petName, away, housemate: atHome, onHousemate, onClose, onUnauthorized }: Props) {
+  const housemate = atHome?.id;
   const [pets, setPets] = useState<MeadowPet[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [status, setStatus] = useState<string | null>("Walking over…");
@@ -32,7 +43,7 @@ export function Meadow({ token, petName, away, onClose, onUnauthorized }: Props)
   const busy = useRef(false);
   const page = useRef<HTMLElement>(null);
   const decorateButton = useRef<HTMLButtonElement>(null);
-  const scene = useMemo(() => new MeadowScene(pets), [pets]);
+  const scene = useMemo(() => new MeadowScene(pets.filter((p) => p.id !== housemate)), [pets, housemate]);
   scene.away = away ?? null;
   scene.held = held;
   const report = useCallback(
@@ -45,17 +56,24 @@ export function Meadow({ token, petName, away, onClose, onUnauthorized }: Props)
   const { decorations, load, move, save } = useDecorations(token, scene, report);
   const pet = pets.find((p) => p.id === selected);
 
+  // Again when someone else lives at home, who may have been the growing pet until now.
   useEffect(() => {
+    let gone = false;
     api
       .meadow(token)
       .then((res) => {
+        if (gone) return;
         setPets(res.pets);
-        load(res.decorations);
+        // Later the treasures may be on the move.
+        if (!loaded) load(res.decorations);
         setLoaded(true);
         setStatus(null);
       })
-      .catch(report);
-  }, [token, load, report]);
+      .catch((e) => !gone && report(e));
+    return () => {
+      gone = true;
+    };
+  }, [token, load, report, housemate]);
 
   useEffect(() => {
     if (selected === null) return;
@@ -150,6 +168,17 @@ export function Meadow({ token, petName, away, onClose, onUnauthorized }: Props)
     }
   };
 
+  const live = async (id: number | null) => {
+    if (busy.current) return;
+    busy.current = true;
+    const refused = await onHousemate(id);
+    busy.current = false;
+    if (refused) return setStatus(refused);
+    setSelected(null);
+    // Home, to see it arrive.
+    if (id !== null) onClose();
+  };
+
   return (
     <main className="meadow" ref={page} tabIndex={-1}>
       <header>
@@ -158,7 +187,7 @@ export function Meadow({ token, petName, away, onClose, onUnauthorized }: Props)
           Back to {petName}
         </button>
       </header>
-      <MeadowLcd scene={scene} selected={selected} onTap={tap}>
+      <MeadowLcd scene={scene} selected={selected === housemate ? null : selected} onTap={tap}>
         {(cell) =>
           decorating &&
           decorations.map((d) => (
@@ -199,10 +228,11 @@ export function Meadow({ token, petName, away, onClose, onUnauthorized }: Props)
           {status}
         </p>
       )}
-      {!status && !decorating && pets.length === 0 && (
+      {loaded && !status && !decorating && pets.every((p) => p.id === housemate) && (
         <p className="caption">
-          Nobody lives here yet. Two weeks after a hamster hatches, a new egg turns up. If you ever want to raise it, your
-          grown-up hamster moves here and is happy forever.
+          {atHome
+            ? `Nobody is here right now. ${atHome.name} lives at home with ${petName}, and can come out here whenever you like.`
+            : "Nobody lives here yet. When a hamster is all grown up and you raise a new egg, it can stay at home with you or play in the grass here. It can always come home again."}
         </p>
       )}
       {pet && (
@@ -217,10 +247,14 @@ export function Meadow({ token, petName, away, onClose, onUnauthorized }: Props)
             A {formOf(pet)} hamster{pet.fur && ` with ${pet.fur} fur`}, raised {DATES.formatRange(new Date(pet.hatchedAt), new Date(pet.movedAt))}
           </p>
           <p className="small">
-            Moved here {Math.floor((Date.parse(pet.movedAt) - Date.parse(pet.hatchedAt)) / 86_400_000)} days old.
+            {Math.floor((Date.parse(pet.movedAt) - Date.parse(pet.hatchedAt)) / 86_400_000)} days old when the next egg came.
             {pet.favouriteFood && ` Favourite food: ${foodById(pet.favouriteFood).name}.`}
           </p>
-          {pet.id === away ? (
+          {pet.id === housemate ? (
+            <p className="small">
+              {pet.name} lives at home with {petName}.
+            </p>
+          ) : pet.id === away ? (
             <p className="small">
               {pet.name} is out visiting {petName} and will be back soon.
             </p>
@@ -229,6 +263,15 @@ export function Meadow({ token, petName, away, onClose, onUnauthorized }: Props)
               Cuddle {pet.name}
             </button>
           )}
+          {pet.id !== housemate && atHome && (
+            <p className="small">
+              {atHome.name} lives at home now. If {pet.name} comes home, {atHome.name} comes here instead, and you can swap them
+              back whenever you like.
+            </p>
+          )}
+          <button type="button" className="btn secondary wide" onClick={() => live(pet.id === housemate ? null : pet.id)}>
+            {pet.id === housemate ? "Go out to the Meadow" : "Come home"}
+          </button>
           {status && (
             <p className="error" role="status">
               {status}
@@ -251,6 +294,7 @@ export function Meadow({ token, petName, away, onClose, onUnauthorized }: Props)
               onClick={() => setSelected(p.id)}
             >
               {p.name}
+              {p.id === housemate && <span className="muted">, at home</span>}
             </button>
           ))}
         </nav>

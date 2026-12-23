@@ -78,8 +78,15 @@ const POOPS: [number, number][] = [
 ];
 const BOX_Y = GROUND - S.presentBox.h;
 const PRESENT_Y = BOX_Y - S.presentLid.h;
-/** How much of a visitor stays in view when it steps aside for a reaction. */
+/** How much of a visitor stays in view when it steps aside for a reaction, and of a housemate when there's little room. */
 const PEEK = 12;
+/** What a housemate always keeps in view. */
+const LEAST_PEEK = 6;
+/** Food beside the pet, with a gap on both sides. */
+const FOOD_W = 9;
+/** A housemate sits by the egg for most of this time, and potters about for the rest. */
+const NEST_EVERY_MS = 20_000;
+const NEST_MS = 14_000;
 /** Now and then a pet shows the habit it has from someone in the Meadow. */
 const HABIT_EVERY_MS = 14_000;
 const HABIT_MS = 1800;
@@ -109,6 +116,8 @@ export class Scene {
   private leaving: { pet: PetView; start: number | null } | null = null;
   /** Who is visiting, until it has walked out of view again. */
   private guest: Critter | null = null;
+  /** Who lives here too, until it has walked out of view. */
+  private mate: Critter | null = null;
   private game: MiniGame | null = null;
   private gameStart = 0;
   private hint: GameId | null = null;
@@ -139,7 +148,15 @@ export class Scene {
     // A friend's pet has no id to tell it by, but the same looks give the same body.
     const body = p.visitor && bodyFor(p.visitor);
     if (body && body !== this.guest?.body) this.guest = { ...critter(p.visitor!.id, body, -1), x: W };
+    // The pet that just made room for an egg stays where it stood, and anyone here when the app opens is here already.
+    const mate = p.housemate;
+    if (mate && prev?.id === mate.id) this.mate = { ...critter(mate.id, bodyFor(mate), -1), x: this.x };
+    else if (mate && !prev) this.mate = { ...critter(mate.id, bodyFor(mate), -1), x: W - bodySize(bodyFor(mate)).w - 1 };
     if (prev && p.id > prev.id) {
+      if (mate?.id === prev.id) {
+        this.setMode("idle");
+        return this.react("egg");
+      }
       this.leaving = { pet: prev, start: null };
       this.reaction = null;
       return this.setMode("idle");
@@ -297,6 +314,13 @@ export class Scene {
     return x >= -1 && x <= S.presentBox.w + 3 && y >= PRESENT_Y - 4;
   }
 
+  /** Whether a tap at this screen position lands on a housemate that can be hugged. */
+  hitsHousemate(fx: number, fy: number): boolean {
+    const [p, c] = [this.pet, this.mate];
+    if (!p?.housemate || !c || this.guest || this.mode !== "idle" || p.stage === "egg" || p.asleep) return false;
+    return fx * W >= Math.max(c.x, this.x + bodySize(bodyFor(p)).w) && fy * H >= GROUND - bodySize(c.body).h;
+  }
+
   /** Whether a tap at this screen position lands on the new egg. */
   hitsEgg(fx: number, fy: number): boolean {
     const p = this.pet;
@@ -349,6 +373,9 @@ export class Scene {
     const e = r ? Math.max(0, t - r.start) : 0;
 
     if (p.stage === "egg" || p.asleep || p.lightsOff) this.guest = null;
+    // Nobody walks past a sleeping pet.
+    if (p.asleep && this.mate?.id !== p.housemate?.id) this.mate = null;
+    if (p.housemate && !this.mate && !this.guest) this.mate = { ...critter(p.housemate.id, bodyFor(p.housemate), -1), x: W };
     if (p.stage === "egg") return this.drawEgg(f, p, t, r?.kind === "egg");
     if (r?.kind === "hatch" && e < 1600) return this.drawEgg(f, p, t, true, true);
 
@@ -357,7 +384,8 @@ export class Scene {
 
     const body = bodyFor(p);
     if (p.asleep) return this.drawSleeping(f, p, body, t, r);
-    if (r?.kind === "hug" && this.guest) return this.drawHug(f, p, body, this.guest, t, r, e);
+    const other = this.guest ?? this.mate;
+    if (r?.kind === "hug" && other) return this.drawHug(f, p, body, other, t, r, e);
     this.drawAwake(f, p, body, t, r, e);
   }
 
@@ -373,12 +401,52 @@ export class Scene {
     const right = p.poops > 0 && !p.lightsOff ? 35 : 47;
     const min = this.leftEdge(p, r);
     if (this.guest) return [min, min + this.spare(w, this.guest)];
+    if (this.mate && p.housemate) return [min, Math.max(min, Math.min(right, this.mateRange(p, this.mate, w, r)[0] - 1) - w)];
     return [min, Math.max(min, right - w)];
   }
 
   /** How far a pet of this width and its visitor can each wander without bumping into each other. */
   private spare(w: number, guest: Critter): number {
     return Math.max(0, Math.floor((W - 4 - w - bodySize(guest.body).w) / 2));
+  }
+
+  /** How far left and right the housemate wanders. Everything else comes first, and it peeks in from the side if it has to. */
+  private mateRange(p: PetView, c: Critter, w: number, r: ActiveReaction | null): [number, number] {
+    const mw = bodySize(c.body).w;
+    const room = W - 2 - this.leftEdge(p, r) - w;
+    if (room >= mw) return [W - 1 - mw - Math.floor((room - mw) / 2), W - 1 - mw];
+    const x = W - Math.max(LEAST_PEEK, Math.min(PEEK, room));
+    return [x, x];
+  }
+
+  /** The housemate potters about on the right, out of the way of food, and leaves the screen to a visitor. */
+  private drawMate(f: Frame, p: PetView, c: Critter, t: number, w: number, r: ActiveReaction | null) {
+    const stays = p.housemate?.id === c.id && !this.guest;
+    if (stays) {
+      const [min, max] = this.mateRange(p, c, w, r);
+      const food = r && (r.kind === "yum" || r.kind === "full" || r.kind === "favourite" || r.action === "meal" || r.action === "snack");
+      c.min = food ? Math.min(W - LEAST_PEEK, Math.max(min, this.x + w + FOOD_W)) : min;
+      c.max = Math.max(c.min, max);
+    } else c.min = c.max = W + 2;
+    const arrived = this.stroll(c, t);
+    if (!stays && arrived) this.mate = null;
+    else drawCritter(f, c, t, c.x, GROUND, { hat: hatFor(p), still: reducedMotion() });
+  }
+
+  /** Lets it live between its `min` and `max`, or walk there first. True when it is there. */
+  private stroll(c: Critter, t: number): boolean {
+    const goal = Math.min(c.max, Math.max(c.min, c.x));
+    if (reducedMotion()) c.x = goal;
+    else if (goal === c.x && c.min === c.max && c === this.mate) Object.assign(c, { doing: "pause", until: 0, dir: -1 });
+    else if (goal === c.x) live(c, t, false);
+    else {
+      Object.assign(c, { doing: "walk", until: 0, dir: goal < c.x ? -1 : 1 });
+      if (t - c.lastStep > 90) {
+        c.lastStep = t;
+        c.x += c.dir;
+      }
+    }
+    return c.x === goal;
   }
 
   /** The visitor potters about on the right, and makes room while a reaction plays. */
@@ -389,16 +457,8 @@ export class Scene {
     else if (reacting) c.min = c.max = W - PEEK;
     else [c.min, c.max] = [right - this.spare(w, c), right];
 
-    const goal = Math.min(c.max, Math.max(c.min, c.x));
-    if (still) c.x = goal;
-    else if (goal === c.x) live(c, t, false);
-    else {
-      Object.assign(c, { doing: "walk", until: 0, dir: goal < c.x ? -1 : 1 });
-      if (t - c.lastStep > 90) {
-        c.lastStep = t;
-        c.x += c.dir;
-      }
-    }
+    // Not through the housemate that is still on its way out.
+    if (!this.mate) this.stroll(c, t);
     if (!p.visitor && c.x >= c.min) this.guest = null;
     else drawCritter(f, c, t, c.x, GROUND, { hat: hatFor(p), still });
   }
@@ -447,6 +507,7 @@ export class Scene {
 
   private drawAwake(f: Frame, p: PetView, body: S.Body, t: number, r: ActiveReaction | null, e: number) {
     const { w, h } = bodySize(body);
+    if (this.mate) this.drawMate(f, p, this.mate, t, w, r);
     if (this.guest) this.drawGuest(f, p, this.guest, t, w, r !== null);
     const [min, max] = this.bounds(p, w, r);
     const hat = hatFor(p);
@@ -464,8 +525,8 @@ export class Scene {
       for (let i = 0; i < Math.min(4, count); i++) {
         const [px, py] = POOPS[i];
         if (px + 5 >= sweep) continue;
-        // Kept apart from a visitor behind it.
-        if (this.guest) f.rect(px, py - 1, S.poop.w, S.poop.h + 1, 0);
+        // Kept apart from anyone behind it.
+        if (this.guest || this.mate) f.rect(px, py - 1, S.poop.w, S.poop.h + 1, 0);
         blit(f, S.poop, px, py);
         blit(f, S.stink[Math.floor(t / 500 + i) % 2], px + 1, py - 4);
       }
@@ -656,7 +717,8 @@ export class Scene {
     const width = badges.reduce((sum, b) => sum + b.w + 1, -1);
     // The bubble sits in the top rows, so move to the left corner if it covers the right one.
     const rightX = W - width;
-    const blocked = bubble !== null && bubble[0] + bubble[1] + 2 > rightX;
+    // Nor do they hang over a housemate, who needs nothing.
+    const blocked = this.mate ? bubble === null || bubble[0] > width : bubble !== null && bubble[0] + bubble[1] + 2 > rightX;
     let x = blocked ? 0 : rightX;
     for (const b of badges) {
       blit(f, b, x, 0);
@@ -669,7 +731,9 @@ export class Scene {
     const bw = S.bubble.w;
     const onRight = this.x + w + bw - 4 <= W;
     const bx = onRight ? this.x + w - 4 : this.x - bw + 4;
-    const by = Math.max(0, top - S.bubble.h - 3) + (Math.floor(t / 800) % 2);
+    // Above a housemate's head, which it may reach.
+    const under = this.mate ? Math.min(top, GROUND - bodySize(this.mate.body).h + 2) : top;
+    const by = Math.max(0, under - S.bubble.h - 3) + (Math.floor(t / 800) % 2);
     blit(f, S.bubble, bx, by);
     const icon = S.WISH_ICONS[wish];
     blit(f, icon, bx + Math.floor((bw - icon.w) / 2), by + 1 + Math.floor((7 - icon.h) / 2));
@@ -726,8 +790,12 @@ export class Scene {
   }
 
   private drawEgg(f: Frame, p: PetView, t: number, excited: boolean, hatching = false) {
-    const x = 19;
+    const mate = this.mate;
+    const x = mate ? Math.floor((W - S.egg.w + 1 - bodySize(mate.body).w) / 2) : 19;
     const y = GROUND - S.egg.h;
+    // It hatches where the egg was.
+    if (mate) this.x = x;
+    const warm = mate && this.drawBrooding(f, p, mate, t, x + S.egg.w, excited);
     const period = excited ? 300 : 2400;
     const phase = t % period;
     const wobbling = excited || phase < 500;
@@ -740,7 +808,26 @@ export class Scene {
       }
     const soon = p.hatchesAt ? Date.parse(p.hatchesAt) - Date.now() < 60_000 : false;
     if (hatching || soon) blit(f, S.eggCrack, x, y);
+    if (warm) this.drawArm(f, mate.body, x + S.egg.w - 1, true);
     if (hatching) sparkles(f, t, x, y, S.egg.w);
+  }
+
+  /** The housemate keeps the egg warm. True while there should be an arm around it. */
+  private drawBrooding(f: Frame, p: PetView, c: Critter, t: number, eggRight: number, excited: boolean): boolean {
+    const still = reducedMotion();
+    const here = p.housemate?.id === c.id;
+    const { w, h } = bodySize(c.body);
+    const nests = here && (still || excited || t % NEST_EVERY_MS < NEST_MS);
+    [c.min, c.max] = !here ? [W + 2, W + 2] : nests ? [eggRight - 1, eggRight - 1] : [eggRight + 1, W - 1 - w];
+    const arrived = this.stroll(c, t);
+    if (!here && arrived) this.mate = null;
+    else if (!nests || !arrived) drawCritter(f, c, t, c.x, GROUND, { hat: hatFor(p), still });
+    else {
+      const expr = excited ? "love" : Math.floor(t / 3500) % 2 === 0 ? "happy" : "normal";
+      drawHammi(f, c.body, c.x, GROUND - h, { frame: 0, expr, flip: true, hat: hatFor(p) });
+      return true;
+    }
+    return false;
   }
 
   private drawFarewell(f: Frame, old: PetView, egg: PetView, t: number, e: number) {
@@ -772,17 +859,41 @@ export class Scene {
     const { w, h } = bodySize(body);
     const right = p.poops > 0 && !p.lightsOff ? 35 : 47;
     const egg = this.showsEgg(p, r);
-    const x = Math.max(egg ? S.nestEgg.w + 4 : 0, Math.floor((right - w) / 2));
+    const mate = this.mate;
+    const nest = egg ? S.nestEgg.w + 4 : 0;
+    const x = mate ? Math.max(2, nest) : Math.max(nest, Math.floor((right - w) / 2));
     const top = GROUND - h;
 
     if (egg) blit(f, S.nestEgg, 1, GROUND - S.nestEgg.h);
+    if (mate) {
+      mate.x = Math.max(W - 2 - bodySize(mate.body).w, x + w + 1);
+      this.drawInBed(f, p, mate.body, mate.x, t + 900);
+    }
+    this.drawInBed(f, p, body, x, t);
     if (!p.lightsOff)
-      for (let i = 0; i < Math.min(4, p.poops); i++) blit(f, S.poop, POOPS[i][0], POOPS[i][1]);
+      for (const [px, py] of POOPS.slice(0, p.poops)) {
+        if (mate) f.rect(px, py - 1, S.poop.w, S.poop.h + 1, 0);
+        blit(f, S.poop, px, py);
+      }
 
+    // Z's drift up and to the right, one at a time.
+    const cycle = r?.kind === "asleep" ? 1200 : 2400;
+    for (let k = 0; k < 2; k++) {
+      const a = ((t + (k * cycle) / 2) % cycle) / cycle;
+      const zx = Math.min(W - 5, x + w - 1 + Math.floor(a * 5));
+      const zy = top - 1 - Math.floor(a * 9);
+      blit(f, a < 0.5 ? S.zSmall : S.zBig, zx, zy);
+    }
+    if (r?.kind === "love") floatHearts(f, t - r.start, x, top, w);
+    if (!p.lightsOff) blit(f, S.bulb, 2, 2);
+  }
+
+  /** Asleep under a quilted blanket over its lower half. */
+  private drawInBed(f: Frame, p: PetView, body: S.Body, x: number, t: number) {
+    const { w, h } = bodySize(body);
+    const top = GROUND - h;
     const breathe = Math.floor(t / 1400) % 2;
     drawHammi(f, body, x, top + breathe, { frame: 0, expr: "sleep", hat: hatFor(p) });
-
-    // A quilted blanket over the lower half.
     const by = top + Math.floor(h * 0.55);
     const bx = x - 2;
     const bw = w + 4;
@@ -796,17 +907,6 @@ export class Scene {
         f.set(i, j, edge ? 2 : dot ? 1 : 0);
       }
     f.rect(bx + 1, by + 1, bw - 2, 1, 1);
-
-    // Z's drift up and to the right, one at a time.
-    const cycle = r?.kind === "asleep" ? 1200 : 2400;
-    for (let k = 0; k < 2; k++) {
-      const a = ((t + (k * cycle) / 2) % cycle) / cycle;
-      const zx = Math.min(W - 5, x + w - 1 + Math.floor(a * 5));
-      const zy = top - 1 - Math.floor(a * 9);
-      blit(f, a < 0.5 ? S.zSmall : S.zBig, zx, zy);
-    }
-    if (r?.kind === "love") floatHearts(f, t - r.start, x, top, w);
-    if (!p.lightsOff) blit(f, S.bulb, 2, 2);
   }
 
   private drawStats(f: Frame, p: PetView) {

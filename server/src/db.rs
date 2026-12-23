@@ -147,8 +147,10 @@ pub struct World {
     pub now: DateTime<Utc>,
     pub tz: Tz,
     pub special_days: Vec<SpecialDay>,
-    /// The ids of the household's pets in the Meadow.
+    /// The ids of the household's former pets: everyone in the Meadow, and the housemate.
     meadow: Vec<i64>,
+    /// The one of them that lives at home.
+    pub housemate: Option<i64>,
     /// The ids of its friends' pets.
     friends: Vec<i64>,
     /// Who the pet's `friend_visit` was, and that visit as it is stored.
@@ -204,6 +206,7 @@ impl World {
     async fn load(mut tx: Transaction<'static, Postgres>, clock: &Clock, household_id: i64) -> Result<Self> {
         let sql = "SELECT p.id, p.pet, p.notify, h.name, h.tz, h.special_days,
                        ARRAY(SELECT id FROM pets WHERE household_id = h.id AND moved_to_meadow_at IS NOT NULL ORDER BY id) AS meadow,
+                       (SELECT id FROM pets WHERE household_id = h.id AND housemate_since IS NOT NULL) AS housemate,
                        ARRAY(SELECT o.id FROM friendships f JOIN pets o ON o.household_id = f.low + f.high - h.id
                              WHERE (f.low = h.id OR f.high = h.id) AND f.waiting_for IS NULL
                                  AND o.moved_to_meadow_at IS NULL AND o.pet->>'stage' <> 'egg' ORDER BY o.id) AS friends,
@@ -229,7 +232,7 @@ impl World {
         let Json(special_days) = row.try_get("special_days")?;
         let tz: String = row.try_get("tz")?;
         let back_at: Option<DateTime<Utc>> = row.try_get("back_at")?;
-        Ok(World {
+        let mut world = World {
             tx,
             household_id,
             pet_id: row.try_get("id")?,
@@ -237,6 +240,7 @@ impl World {
             tz: tz.parse().map_err(|e| anyhow::anyhow!("household time zone: {e}"))?,
             special_days,
             meadow: row.try_get("meadow")?,
+            housemate: row.try_get("housemate")?,
             friends: row.try_get("friends")?,
             guest: guest.map(|Json(g)| g),
             stored_visit: pet.friend_visit.clone(),
@@ -245,13 +249,23 @@ impl World {
             notify,
             news: back_at.is_some_and(|at| at <= now),
             turn: None,
-        })
+        };
+        world.welcome_housemate();
+        Ok(world)
+    }
+
+    /// Whoever lives at home isn't on a visit, also when it was before it came home, or when an older server sent it.
+    fn welcome_housemate(&mut self) {
+        if self.housemate.is_some() && self.pet.visitor(self.now) == self.housemate {
+            self.pet.end_visit(self.now);
+            self.news = true;
+        }
     }
 
     /// Bring the pet up to `now`, in memory only.
     fn tick(&mut self, roll: &mut dyn FnMut() -> f64) -> Vec<Happening> {
-        let mut ctx =
-            Ctx { tz: self.tz, special_days: &self.special_days, meadow: &self.meadow, friends: &self.friends, roll };
+        let in_meadow: Vec<i64> = self.meadow.iter().copied().filter(|id| Some(*id) != self.housemate).collect();
+        let mut ctx = Ctx { tz: self.tz, special_days: &self.special_days, meadow: &in_meadow, friends: &self.friends, roll };
         let happenings = self.pet.tick(self.now, &mut ctx);
         self.news |= !happenings.is_empty();
         happenings
@@ -378,6 +392,18 @@ impl World {
         Ok(true)
     }
 
+    /// Hug the housemate. Only the first hug of the day is written down and makes the pet happier.
+    pub async fn hug_housemate(&mut self, who: &str, housemate: i64) -> Result<()> {
+        let sql = "UPDATE pets SET hugged_on = $1 WHERE id = $2 AND hugged_on IS DISTINCT FROM $1";
+        let today = self.now.with_timezone(&self.tz).date_naive();
+        if sqlx::query(sql).bind(today).bind(self.pet_id).execute(&mut *self.tx).await?.rows_affected() == 1 {
+            self.pet.enjoy_hug();
+            let name = self.elder(housemate).await?.name;
+            self.add_event(self.now, who, &format!("{} and {name} had a big hug 💛", self.pet.name)).await?;
+        }
+        Ok(())
+    }
+
     /// The name of the visitor whose present is waiting.
     pub async fn present_from(&mut self) -> Result<Option<String>> {
         if let Some(id) = self.pet.present_from(self.now) {
@@ -419,12 +445,12 @@ impl World {
         Ok(())
     }
 
-    /// Whether a pet of this household has moved to the Meadow.
+    /// Whether this is not the household's first pet.
     pub fn has_meadow(&self) -> bool {
         !self.meadow.is_empty()
     }
 
-    /// One of the household's pets in the Meadow.
+    /// One of the household's former pets.
     pub async fn elder(&mut self, id: i64) -> Result<Pet> {
         let Json(pet) =
             sqlx::query_scalar("SELECT pet FROM pets WHERE household_id = $1 AND id = $2 AND moved_to_meadow_at IS NOT NULL")
@@ -436,9 +462,14 @@ impl World {
         Ok(pet)
     }
 
-    /// Move the pet to the Meadow for good and carry on with a new egg.
-    pub async fn move_to_meadow(&mut self, who: &str, egg_name: String) -> Result<()> {
-        self.add_event(self.now, who, &format!("{who} walked {} to the Meadow 🌼", self.pet.name)).await?;
+    /// Carry on with a new egg. The pet stays as its housemate, or moves to the Meadow.
+    pub async fn start_egg(&mut self, who: &str, egg_name: String, stays: bool) -> Result<()> {
+        let line = if stays {
+            format!("{who} found a little egg, and {} is {egg_name}'s big sibling now 💛", self.pet.name)
+        } else {
+            to_the_meadow(&self.pet.name)
+        };
+        self.add_event(self.now, who, &line).await?;
         self.save().await?;
         sqlx::query("UPDATE pets SET moved_to_meadow_at = $1 WHERE id = $2")
             .bind(self.now)
@@ -446,12 +477,52 @@ impl World {
             .execute(&mut *self.tx)
             .await?;
         self.meadow.push(self.pet_id);
+        if stays {
+            self.set_housemate(who, Some(self.pet_id)).await?;
+        }
         let elder = self.elder(self.meadow[rand::random_range(0..self.meadow.len())]).await?;
         self.pet = self.pet.successor(egg_name, self.now, rand::random());
         self.pet.take_after(&elder, &mut || rand::random::<f64>());
         self.notify = NotifyState::default();
         self.pet_id = setup::lay_egg(&mut self.tx, self.household_id, &self.pet).await?;
         self.add_event(self.now, who, &format!("{who} found a little egg and named it {} 🥚", self.pet.name)).await
+    }
+
+    /// Let one of the former pets live at home, in place of whoever does now, or nobody.
+    pub async fn change_housemate(&mut self, who: &str, new: Option<i64>) -> Result<()> {
+        let old = match self.housemate {
+            Some(old) => Some(self.elder(old).await?.name),
+            None => None,
+        };
+        let line = match (new, old) {
+            (Some(new), old) => {
+                let line = format!("{who} asked {} to come home", self.elder(new).await?.name);
+                add_meadow_line(&mut self.tx, self.household_id, new, self.now, who, &format!("{line} 💛")).await?;
+                old.map_or(format!("{line} 💛"), |old| format!("{line}, and {old} is in the Meadow now 🌼"))
+            }
+            (None, Some(old)) => to_the_meadow(&old),
+            (None, None) => return Ok(()),
+        };
+        self.add_event(self.now, who, &line).await?;
+        self.set_housemate(who, new).await
+    }
+
+    async fn set_housemate(&mut self, who: &str, new: Option<i64>) -> Result<()> {
+        if let Some(old) = self.housemate {
+            let line = to_the_meadow(&self.elder(old).await?.name);
+            add_meadow_line(&mut self.tx, self.household_id, old, self.now, who, &line).await?;
+            sqlx::query("UPDATE pets SET housemate_since = NULL WHERE id = $1").bind(old).execute(&mut *self.tx).await?;
+        }
+        let sql = "UPDATE pets SET housemate_since = $1 WHERE id = $2";
+        sqlx::query(sql).bind(self.now).bind(new).execute(&mut *self.tx).await?;
+        self.housemate = new;
+        self.welcome_housemate();
+        Ok(())
+    }
+
+    /// Whether `id` is one of the household's former pets.
+    pub fn knows(&self, id: i64) -> bool {
+        self.meadow.contains(&id)
     }
 
     pub async fn add_event(&mut self, at: DateTime<Utc>, who: &str, text: &str) -> Result<()> {
@@ -598,9 +669,25 @@ async fn merge_event(db: &mut PgConnection, pet_id: i64, now: DateTime<Utc>, who
     Ok(false)
 }
 
-/// All the household's pets, (id, pet, when it moved to the Meadow), first one first.
-pub async fn pets(pool: &PgPool, household_id: i64) -> Result<Vec<(i64, Json<Pet>, Option<DateTime<Utc>>)>> {
-    let sql = "SELECT id, pet, moved_to_meadow_at FROM pets WHERE household_id = $1 ORDER BY moved_to_meadow_at, id";
+fn to_the_meadow(name: &str) -> String {
+    format!("{name} is in the Meadow now, and can come home whenever you like 🌼")
+}
+
+/// Add a line, or count up the one before it, in the diary of a pet in the Meadow, which is never trimmed. On a day with very
+/// many lines the last ones are not written down.
+async fn add_meadow_line(db: &mut PgConnection, household_id: i64, pet_id: i64, now: DateTime<Utc>, who: &str, text: &str) -> Result<()> {
+    let today = "SELECT count(*) FROM events WHERE pet_id = $1 AND at > $2";
+    if !merge_event(db, pet_id, now, who, text).await?
+        && sqlx::query_scalar::<_, i64>(today).bind(pet_id).bind(now - Duration::hours(24)).fetch_one(&mut *db).await? < MEADOW_LINES_PER_DAY
+    {
+        insert_event(db, household_id, pet_id, now, who, text).await?;
+    }
+    Ok(())
+}
+
+/// All the household's pets, (id, pet, when it moved to the Meadow, whether it lives at home all the same), first one first.
+pub async fn pets(pool: &PgPool, household_id: i64) -> Result<Vec<(i64, Json<Pet>, Option<DateTime<Utc>>, bool)>> {
+    let sql = "SELECT id, pet, moved_to_meadow_at, housemate_since IS NOT NULL FROM pets WHERE household_id = $1 ORDER BY moved_to_meadow_at, id";
     Ok(sqlx::query_as(sql).bind(household_id).fetch_all(pool).await?)
 }
 
@@ -612,8 +699,7 @@ pub async fn meadow_diary(db: impl PgExecutor<'_>, household_id: i64, pet_id: i6
     Ok(sqlx::query_as(sql).bind(household_id).bind(pet_id).fetch_all(db).await?)
 }
 
-/// Cuddle a pet in the Meadow. Only its diary changes, and nothing is ever trimmed from it. On a day with very many lines
-/// the last cuddles are not written down.
+/// Cuddle a pet in the Meadow. Only its diary changes.
 /// Returns the diary, or None if this household has no such pet there.
 pub async fn meadow_cuddle(pool: &PgPool, clock: &Clock, member: &Member, pet_id: i64) -> Result<Option<Vec<Event>>> {
     let mut tx = pool.begin().await?;
@@ -622,12 +708,7 @@ pub async fn meadow_cuddle(pool: &PgPool, clock: &Clock, member: &Member, pet_id
     let name: Option<String> = sqlx::query_scalar(sql).bind(member.household_id).bind(pet_id).fetch_optional(&mut *tx).await?;
     let Some(name) = name else { return Ok(None) };
     let (now, text) = (clock.now(), format!("{} cuddled {name}", member.name));
-    let today = "SELECT count(*) FROM events WHERE pet_id = $1 AND at > $2";
-    if !merge_event(&mut tx, pet_id, now, &member.name, &text).await?
-        && sqlx::query_scalar::<_, i64>(today).bind(pet_id).bind(now - Duration::hours(24)).fetch_one(&mut *tx).await? < MEADOW_LINES_PER_DAY
-    {
-        insert_event(&mut tx, member.household_id, pet_id, now, &member.name, &text).await?;
-    }
+    add_meadow_line(&mut tx, member.household_id, pet_id, now, &member.name, &text).await?;
     let diary = meadow_diary(&mut *tx, member.household_id, pet_id).await?;
     tx.commit().await?;
     Ok(Some(diary))
