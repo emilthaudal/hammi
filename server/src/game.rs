@@ -22,6 +22,8 @@ const WISH_BONUS_FUN: f64 = 15.0;
 const STARRY_WISHES: u32 = 7;
 const BLOSSOM_LEAST: u32 = 4;
 const DREAMY_NIGHTS: u32 = 3;
+/// Dreamy also takes this much food, and this many plays and cuddles together.
+const DREAMY_CARE: u32 = 4;
 /// From this age on the household may start a new egg.
 const NEW_EGG_AFTER: Duration = Duration::days(14);
 /// How long a woken-up Hammi stays awake with nobody doing anything, by lights on / off.
@@ -168,7 +170,7 @@ pub struct Care {
     pub pets: u32,
     #[serde(default)]
     pub wishes: u32,
-    /// Nights slept through to the morning with the lights off.
+    /// Nights with the lights off from midnight or earlier until the morning.
     #[serde(default)]
     pub cosy_nights: u32,
     /// Every different food eaten and game played.
@@ -202,6 +204,9 @@ pub struct Pet {
     pub asleep: bool,
     pub napping: bool,
     pub lights_off: bool,
+    /// Whether the lights were off at the last midnight.
+    #[serde(default)]
+    pub tucked_in: bool,
     pub care: Care,
     pub last_counted_pet: Option<DateTime<Utc>>,
     pub last_tick: DateTime<Utc>,
@@ -378,7 +383,10 @@ impl Care {
             Some(SecretForm::Curious)
         } else if least >= BLOSSOM_LEAST && 2 * least >= most {
             Some(SecretForm::Blossom)
-        } else if self.cosy_nights >= DREAMY_NIGHTS {
+        } else if self.cosy_nights >= DREAMY_NIGHTS
+            && self.meals + self.snacks >= DREAMY_CARE
+            && self.plays + self.pets >= DREAMY_CARE
+        {
             Some(SecretForm::Dreamy)
         } else {
             None
@@ -406,6 +414,7 @@ impl Pet {
             asleep: false,
             napping: false,
             lights_off: false,
+            tucked_in: false,
             care: Care::default(),
             last_counted_pet: None,
             last_tick: now,
@@ -484,6 +493,7 @@ impl Pet {
         let today = at.with_timezone(&tz).date_naive();
         if self.last_local_date != Some(today) {
             self.last_local_date = Some(today);
+            self.tucked_in = self.lights_off;
             if let Some(day) = SpecialDay::on(ctx.special_days, today) {
                 out.push(Happening::SpecialDay(day.text.clone()));
             }
@@ -515,7 +525,7 @@ impl Pet {
             }
             let done = if self.napping { self.energy >= 100.0 } else { !night };
             if done {
-                if !self.napping && self.lights_off {
+                if !self.napping && self.lights_off && self.tucked_in {
                     self.care.cosy_nights += 1;
                 }
                 self.asleep = false;
@@ -1011,6 +1021,27 @@ mod tests {
     }
 
     #[test]
+    fn dreamy_takes_early_nights_and_ordinary_care() {
+        // Grows up with the lights turned off every night at `bedtime`, an hour in UTC, and `care` of each kind.
+        let raise = |bedtime: u32, care: u32| {
+            let mut p = hatched(noon());
+            p.care.meals = care;
+            p.care.pets = care;
+            for hour in 1..=97 {
+                let now = noon() + Duration::hours(hour);
+                p.t(now);
+                if now.hour() == bedtime {
+                    p.a(ActionKind::Lights, 0, 0, now);
+                }
+            }
+            p.secret_form
+        };
+        assert_eq!(raise(21, DREAMY_CARE), Some(SecretForm::Dreamy));
+        assert_eq!(raise(21, 0), None, "never fed or cuddled");
+        assert_eq!(raise(2, DREAMY_CARE), None, "lights off long after midnight");
+    }
+
+    #[test]
     fn a_child_from_before_secret_forms_grows_up_as_usual() {
         let mut p = hatched(noon());
         p.care.plays = 20;
@@ -1108,6 +1139,7 @@ mod tests {
             ("tries new things", Habits { variety: 0.7, snack: 0.6, play: 0.6, ..usual }),
             ("grants wishes", Habits { visits: 7, wish: 1.0, ..usual }),
             ("tucks it in at night", Habits { lights: 0.9, ..usual }),
+            ("only does the lights", Habits { visits: 0, wish: 0.0, lights: 1.0, ..usual }),
         ];
         let forms = ["chonky", "zoomy", "fluffy", "snuggly", "starry", "curious", "blossom", "dreamy"];
         let mut rng = StdRng::seed_from_u64(1);

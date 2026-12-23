@@ -65,7 +65,9 @@ export class SeedCatch implements MiniGame {
       return null;
     }
     if (t >= this.nextSeed && elapsed < DURATION_MS - 2500) {
-      this.seeds.push({ x: 1 + Math.floor(Math.random() * (W - 5)), y: -SEED.h, caught: false, missedAt: null });
+      // Only where Hammi's middle can get to, or nobody could catch it.
+      const edge = Math.ceil(w * 0.2);
+      this.seeds.push({ x: edge - 1 + Math.floor(Math.random() * (W + 1 - 2 * edge)), y: -SEED.h, caught: false, missedAt: null });
       this.nextSeed = t + 600 + Math.random() * 350;
     }
 
