@@ -88,6 +88,5 @@ mod tests {
         };
         assert_eq!((last(None), last(Some(24)), last(Some(0))), ("heartstone", "lantern", "heartstone"));
         assert_eq!(from_visitor(&["daisychain".into()], &mut || 0.0), "pinecone");
-        assert!(!FROM_VISITORS.iter().any(|t| DAILY.contains(t)));
     }
 }

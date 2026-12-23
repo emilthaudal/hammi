@@ -563,7 +563,7 @@ impl Pet {
 
     /// Who is here from the Meadow right now.
     pub fn visitor(&self, now: DateTime<Utc>) -> Option<i64> {
-        self.visit.as_ref().filter(|v| v.until > now && self.stage != Stage::Egg).map(|v| v.visitor)
+        self.visit.as_ref().filter(|v| v.until > now).map(|v| v.visitor)
     }
 
     /// Who left a present that nobody has opened yet.
