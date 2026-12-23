@@ -604,6 +604,16 @@ async fn households_cannot_see_or_change_each_other() {
     assert_eq!((&state["name"], &state["poops"], &state["events"]), (&json!("Nibbles"), &json!(1), &json!([])));
     assert_eq!(state["giftAvailable"], true);
     assert_eq!(server.get(&b, "treasures").await["items"], json!([]));
+
+    server.login("a", "Ada").await;
+    server.post(&a, "household", json!({ "name": "Ada's house" })).await;
+    assert_eq!(server.get(&a, "household").await, json!({ "name": "Ada's house", "code": "a" }));
+    assert_eq!(server.get(&b, "household").await, json!({ "name": "Home", "code": "b" }));
+    let members = async |code: &str| server.post("", "code", json!({ "code": code })).await.1["members"].clone();
+    assert_eq!((members("a").await, members("b").await), (json!(["Emil", "Ada"]), json!(["Emil"])));
+    assert_eq!(server.post("nonsense", "household", json!({ "name": "Mine" })).await.0, 401);
+    let (status, body) = server.post("", "code", json!({ "code": "c" })).await;
+    assert_eq!((status, body), (StatusCode::UNAUTHORIZED, Value::Null), "nothing about any household without a code");
     server.post(&b, "push/unsubscribe", json!({ "endpoint": "https://push.example/a" })).await;
     assert_eq!(sub_owner().await, ("a".into(), "a".into()), "b can't remove a's subscription");
 
@@ -761,4 +771,176 @@ async fn static_files_are_cached_by_kind_and_never_faked() {
     }
     assert_eq!(get("/api/health").await, answer(200, "", ""));
     server.stop().await;
+}
+
+/// Run an admin command and return its output.
+async fn admin(url: &str, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(env!("CARGO_BIN_EXE_hammi-server")).env_clear().env("DATABASE_URL", url).args(args).output().await.unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    if out.status.success() { Ok(text(out.stdout)) } else { Err(text(out.stderr)) }
+}
+
+#[tokio::test]
+async fn admin_commands_make_and_list_households() {
+    let (url, pg) = database().await;
+    // As when the first start was refused: tables, but no household yet.
+    Server::start(&url, &[]).await.stop().await;
+    sqlx::raw_sql("TRUNCATE households CASCADE").execute(&pg).await.unwrap();
+    assert!(admin(&url, &["new-household", "Farm"]).await.unwrap_err().contains("start the server once first"));
+    let server = Server::start(&url, &[]).await;
+
+    let printed = admin(&url, &["new-household", " Mormor's hus ", "--tz", "Atlantic/Faroe"]).await.unwrap();
+    let code = printed.split_once("Code:   ").unwrap().1.lines().next().unwrap();
+    assert!(printed.contains(&format!("Invite: https://hammi.thaudal.com/#join={code}\n")), "{printed}");
+    for bad in [&["new-household", ""][..], &["new-household", "--tz"], &["new-household", "A", "--tz", "Mars"], &["new-houshold", "A"]] {
+        admin(&url, bad).await.unwrap_err();
+    }
+
+    // The egg waits for the first login.
+    let pet = async || -> Value {
+        let sql = "SELECT pet FROM pets JOIN households h ON h.id = household_id WHERE tz = 'Atlantic/Faroe'";
+        sqlx::query_scalar(sql).fetch_one(&pg).await.unwrap()
+    };
+    let (status, found) = server.post("", "code", json!({ "code": code })).await;
+    assert_eq!((status, found), (StatusCode::OK, json!({ "name": "Mormor's hus", "code": code, "members": [] })));
+    assert_eq!((&pet().await["stage"], &pet().await["egg_found_at"]), (&json!("egg"), &Value::Null));
+    let token = server.login(code, "Mormor").await;
+    assert_ne!(pet().await["egg_found_at"], Value::Null);
+    server.login(code, "Morfar").await;
+
+    let list = admin(&url, &["households"]).await.unwrap();
+    let rows: Vec<Vec<&str>> = list.lines().skip(1).map(|l| l.split_whitespace().collect()).collect();
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][1..], ["Home", "0", &today]);
+    assert_eq!(rows[1][1..], ["Mormor's", "hus", "2", &today]);
+    assert!(!list.contains(code) && !list.contains("secret-code"));
+
+    server.post(&token, "household", json!({ "name": "Farmors hus" })).await;
+    server.post("", "code", json!({ "code": "WRNG-CQDE" })).await;
+
+    // A new code replaces the old one, here and in the first household, and nobody is logged out.
+    let first = server.login("secret-code", "Emil").await;
+    let renew = async |id: &str| admin(&url, &["new-code", id]).await.unwrap().split_once("Code:   ").unwrap().1.lines().next().unwrap().to_string();
+    let check = async |code: &str| server.post("", "code", json!({ "code": code })).await.0;
+    let codes = [renew(rows[1][0]).await, renew(rows[0][0]).await];
+    assert_eq!((check(code).await, check("secret-code").await), (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED));
+    assert_eq!(server.post("", "code", json!({ "code": codes[0] })).await.1["members"], json!(["Mormor", "Morfar"]));
+    assert_eq!(server.get(&token, "household").await, json!({ "name": "Farmors hus", "code": codes[0] }));
+    assert_eq!(server.get(&first, "household").await, json!({ "name": "Home", "code": codes[1] }));
+    assert!(admin(&url, &["new-code", "999"]).await.unwrap_err().contains("no household 999"));
+    for bad in [&["new-code"][..], &["new-code", "Home"]] {
+        admin(&url, bad).await.unwrap_err();
+    }
+    let log = server.log();
+    assert!(log.contains("listening"));
+    for secret in [code, &codes[0], &codes[1], &code.replace('-', ""), "WRNG", "secret-code", &token, "Mormor", "Morfar", "Farmor"] {
+        assert!(!log.contains(secret), "{secret} is in the log:\n{log}");
+    }
+}
+
+#[tokio::test]
+async fn signs_in_with_a_code_and_a_name() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    add_household(&pg, "ABCD-2345", &adult(Utc::now())).await;
+    let code = async |code: &str| server.post("", "code", json!({ "code": code })).await.0;
+    for typed in ["ABCD-2345", "abcd2345", " ab cd 23 45 ", "aBcD - 2345"] {
+        assert_eq!(code(typed).await, 200, "{typed}");
+    }
+    assert_eq!(code(" secret-code ").await, 200);
+    for wrong in ["", "SECRET-CODE", "secretcode", "ABCD-2346", "ABCD"] {
+        assert_eq!(code(wrong).await, 401, "{wrong}");
+    }
+
+    // The same request the web app has always sent.
+    let login = async |name: &str| server.post("", "login", json!({ "passcode": "abcd2345", "name": name })).await.1["name"].clone();
+    for name in ["Søren", " søren ", "SØREN"] {
+        assert_eq!(login(name).await, "Søren");
+    }
+    assert_eq!(login("Emil").await, "Emil");
+    // From before capitals were ignored.
+    sqlx::query("INSERT INTO members (household_id, name) SELECT household_id, 'emil' FROM members LIMIT 1").execute(&pg).await.unwrap();
+    for (name, member) in [("emil", "emil"), ("Emil", "Emil"), ("EMIL", "Emil")] {
+        assert_eq!(login(name).await, member);
+    }
+    let members: Vec<String> = sqlx::query_scalar("SELECT name FROM members ORDER BY id").fetch_all(&pg).await.unwrap();
+    assert_eq!(members, ["Søren", "Emil", "emil"]);
+}
+
+#[tokio::test]
+async fn wrong_codes_are_limited() {
+    let (url, _pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let client = reqwest::Client::new();
+    let send = async |path: &str, body: Value, real_ip: &str, forged: &str| {
+        let req = client.post(format!("{}/api/{path}", server.base)).json(&body);
+        let forged = [("cf-connecting-ip", forged), ("x-forwarded-for", forged), ("true-client-ip", forged), ("forwarded", forged)];
+        let req = forged.iter().fold(req.header("x-real-ip", real_ip), |req, (name, value)| req.header(*name, *value));
+        req.send().await.unwrap()
+    };
+    let guess = async |code: &str, real_ip: &str, forged: &str| send("code", json!({ "code": code }), real_ip, forged).await.status().as_u16();
+
+    // A family member is already logged in at home.
+    let token = server.login("secret-code", "Emil").await;
+    let state = client.get(format!("{}/api/state", server.base)).bearer_auth(&token).header("x-real-ip", "192.0.2.1");
+    assert_eq!(state.send().await.unwrap().status(), 200);
+
+    // Ten from one address, whatever the headers that a visitor can forge say, and however it asks.
+    for i in 0..10 {
+        assert_eq!(guess("wrong", "198.51.100.1", &format!("203.0.113.{i}")).await, 401);
+    }
+    assert_eq!(guess("secret-code", "198.51.100.1", "203.0.113.99").await, 429);
+    let login = send("login", json!({ "passcode": "secret-code", "name": "Emil" }), "198.51.100.1", "203.0.113.99").await;
+    assert_eq!(login.status(), 429);
+    assert!(login.text().await.unwrap().contains("Take a little break"));
+    assert_eq!(guess("secret-code", "198.51.100.2", "198.51.100.1").await, 200, "someone else is not affected");
+
+    // Even with a new trusted address for every guess, many at once, there is a ceiling.
+    let mut statuses = Vec::new();
+    for batch in 0..16 {
+        let mut guesses = tokio::task::JoinSet::new();
+        for i in 0..20 {
+            let req = client.post(format!("{}/api/code", server.base)).header("x-real-ip", format!("10.0.{batch}.{i}"));
+            let req = req.json(&json!({ "code": "wrong" }));
+            guesses.spawn(async move { req.send().await.unwrap().status().as_u16() });
+        }
+        statuses.extend(guesses.join_all().await);
+    }
+    assert_eq!(statuses.iter().filter(|s| **s == 401).count(), 290);
+    assert_eq!(statuses.iter().filter(|s| **s == 429).count(), 30);
+    assert_eq!(guess("secret-code", "198.51.100.3", "192.0.2.1").await, 429, "a forged home address does not help");
+    // At home the right code still works, and so does everyone who is logged in.
+    assert_eq!(guess("secret-code", "192.0.2.1", "10.0.0.1").await, 200);
+    assert_eq!(server.get(&token, "state").await["stage"], "egg");
+    for _ in 0..60 {
+        assert_eq!(guess("wrong", "192.0.2.1", "10.0.0.1").await, 401);
+    }
+    assert_eq!(guess("secret-code", "192.0.2.1", "10.0.0.1").await, 429, "but not for guessing");
+}
+
+#[tokio::test]
+async fn wrong_codes_do_not_stop_others_at_a_shared_address() {
+    let (url, _pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let client = reqwest::Client::new();
+    let guess = |code: &str, real_ip: &str| {
+        let req = client.post(format!("{}/api/code", server.base)).header("x-real-ip", real_ip).json(&json!({ "code": code }));
+        async move { req.send().await.unwrap().status().as_u16() }
+    };
+    // Cloudflare's own address.
+    for _ in 0..20 {
+        assert_eq!(guess("wrong", "2606:4700:3030::ac43:a2a1").await, 401);
+    }
+    assert_eq!(guess("secret-code", "2606:4700:3030::ac43:a2a1").await, 200);
+
+    // More right codes at once than wrong ones are allowed, with one wrong code left.
+    for _ in 0..9 {
+        assert_eq!(guess("wrong", "198.51.100.1").await, 401);
+    }
+    let mut right = tokio::task::JoinSet::new();
+    for _ in 0..30 {
+        right.spawn(guess("secret-code", "198.51.100.1"));
+    }
+    assert_eq!(right.join_all().await, [200; 30]);
 }

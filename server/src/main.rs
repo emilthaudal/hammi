@@ -1,4 +1,6 @@
+mod admin;
 mod api;
+mod codes;
 mod db;
 mod game;
 mod gifts;
@@ -10,12 +12,13 @@ mod web;
 use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use sqlx::Connection;
 use tokio::time::timeout;
 
+use codes::Guesses;
 use db::World;
 use notify::Note;
 use push::{Delivery, Pusher};
@@ -43,6 +46,7 @@ pub struct AppState {
     pub pool: PgPool,
     pub clock: Clock,
     pub pusher: Option<Pusher>,
+    pub guesses: Guesses,
 }
 
 pub type Shared = Arc<AppState>;
@@ -53,9 +57,21 @@ fn env_or(key: &str, default: &str) -> String {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("gen-vapid") {
-        return push::gen_vapid();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => serve().await,
+        ["gen-vapid"] => push::gen_vapid(),
+        ["households"] => admin::households().await,
+        ["new-household", name] => admin::new_household(name, "Europe/Copenhagen").await,
+        ["new-household", name, "--tz", tz] => admin::new_household(name, tz).await,
+        ["new-code", id] => admin::new_code(id).await,
+        _ => bail!(
+            "usage: hammi-server [gen-vapid | households | new-household \"<name>\" [--tz Europe/Copenhagen] | new-code <household id>]"
+        ),
     }
+}
+
+async fn serve() -> Result<()> {
     tracing_subscriber::fmt().init();
 
     let clock = Clock {
@@ -80,7 +96,7 @@ async fn main() -> Result<()> {
         }
     };
 
-    let state: Shared = Arc::new(AppState { pool, clock, pusher });
+    let state: Shared = Arc::new(AppState { pool, clock, pusher, guesses: Guesses::new(Instant::now()) });
     tokio::spawn(ticker(state.clone()));
 
     let static_dir = env_or("STATIC_DIR", "../web/dist");

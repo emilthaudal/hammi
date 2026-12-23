@@ -23,7 +23,7 @@ bun install
 bun run dev
 ```
 
-Log in with passcode `hammi` and any name.
+Log in with the code `hammi` and any name.
 
 Push notifications need VAPID keys: run `cargo run -- gen-vapid` in `server/` and export the two printed variables before starting the server. Browsers only allow push on `localhost` or HTTPS.
 
@@ -36,5 +36,7 @@ One service built from the root `Dockerfile`, with these settings on the service
 1. Add a Postgres database to the project and set `DATABASE_URL` on the service to it.
 2. Set `HAMMI_PASSCODE`, `VAPID_PRIVATE_KEY`, `VAPID_PUBLIC_KEY` and `VAPID_SUBJECT` (`mailto:you@example.com`).
 3. Generate a domain and open it on your phone, then use **Add to Home Screen** (iOS needs this for notifications).
+
+For another household, with its own Hammi, run `hammi-server new-household "<name>"` in the running container (`railway ssh`) and send them the invite link it prints.
 
 On its first start the server fills an empty Postgres. The image looks for the old SQLite database at `/data/hammi-v2.db` and refuses to start if it isn't there, so an existing pet is never replaced by a new egg. It also refuses a database whose `-wal` file is missing, or whose pet was last saved more than an hour ago; the error says how to import such a pet anyway. For a new installation without an old pet, set `LEGACY_SQLITE_PATH` to an empty value.

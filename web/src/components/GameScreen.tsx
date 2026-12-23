@@ -187,7 +187,7 @@ export function GameScreen({ session, onLogout }: Props) {
     const handle = (down: boolean) => (e: KeyboardEvent) => {
       const button = KEYS[e.key];
       const target = e.target as HTMLElement | null;
-      if (!button || showSettings || target?.closest("input, textarea, button")) return;
+      if (!button || document.querySelector("dialog[open]") || target?.closest("input, textarea, button")) return;
       if (down && e.repeat) return e.preventDefault();
       e.preventDefault();
       pressRef.current(button, down);
@@ -200,7 +200,7 @@ export function GameScreen({ session, onLogout }: Props) {
       window.removeEventListener("keydown", onDown);
       window.removeEventListener("keyup", onUp);
     };
-  }, [showSettings]);
+  }, []);
 
   const latest = pet?.events[0];
   const wished = pet?.wish && !pet.asleep ? ICONS.findIndex((i) => i.id === pet.wish) : -1;

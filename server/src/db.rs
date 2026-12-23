@@ -10,7 +10,7 @@ use sqlx::{FromRow, PgExecutor, PgPool, Postgres, Transaction};
 
 use crate::game::{self, Ctx, Happening, Pet, SpecialDay};
 use crate::notify::NotifyState;
-use crate::Clock;
+use crate::{codes, Clock};
 
 #[derive(Serialize, FromRow)]
 pub struct Event {
@@ -33,6 +33,14 @@ pub struct PushSub {
     pub endpoint: String,
     pub p256dh: String,
     pub auth: String,
+}
+
+#[derive(Serialize, FromRow)]
+pub struct Household {
+    #[serde(skip)]
+    pub id: i64,
+    pub name: String,
+    pub code: String,
 }
 
 /// The logged-in player.
@@ -209,28 +217,50 @@ impl World {
         Ok(Some(count == 1))
     }
 
-    /// Log `name` in with a new token, creating the member the first time.
-    pub async fn create_session(&mut self, token: &str, name: &str) -> Result<()> {
-        sqlx::query("INSERT INTO members (household_id, name) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-            .bind(self.household_id)
-            .bind(name)
+    /// Log `name` in with a new token, creating the member the first time. Returns the member's name, which may have
+    /// other capitals than `name`. Older households can have both "Emil" and "emil", so the exact name goes first.
+    pub async fn create_session(&mut self, token: &str, name: &str) -> Result<String> {
+        let mut members = members(&mut *self.tx, self.household_id).await?;
+        let same = |(_, n): &(i64, String)| n.to_lowercase() == name.to_lowercase();
+        let known = members.iter().position(|(_, n)| n == name).or_else(|| members.iter().position(same));
+        let (id, name) = match known {
+            Some(i) => members.swap_remove(i),
+            None => {
+                sqlx::query_as("INSERT INTO members (household_id, name) VALUES ($1, $2) RETURNING id, name")
+                    .bind(self.household_id)
+                    .bind(name)
+                    .fetch_one(&mut *self.tx)
+                    .await?
+            }
+        };
+        sqlx::query("INSERT INTO sessions (token_hash, member_id) VALUES ($1, $2)")
+            .bind(token_hash(token))
+            .bind(id)
             .execute(&mut *self.tx)
             .await?;
-        sqlx::query(
-            "INSERT INTO sessions (token_hash, member_id)
-             SELECT $1, id FROM members WHERE household_id = $2 AND name = $3",
-        )
-        .bind(token_hash(token))
-        .bind(self.household_id)
-        .bind(name)
-        .execute(&mut *self.tx)
-        .await?;
-        Ok(())
+        Ok(name)
     }
 }
 
-pub async fn household_by_code(pool: &PgPool, code: &str) -> Result<Option<i64>> {
-    Ok(sqlx::query_scalar("SELECT id FROM households WHERE code = $1").bind(code).fetch_optional(pool).await?)
+/// Find a household by its code as typed. The first household's code can be anything and has to match exactly.
+pub async fn household_by_code(pool: &PgPool, typed: &str) -> Result<Option<Household>> {
+    let sql = "SELECT id, name, code FROM households WHERE code IN ($1, $2) ORDER BY code = $1 DESC LIMIT 1";
+    Ok(sqlx::query_as(sql).bind(typed).bind(codes::normalize(typed)).fetch_optional(pool).await?)
+}
+
+pub async fn household(pool: &PgPool, id: i64) -> Result<Household> {
+    Ok(sqlx::query_as("SELECT id, name, code FROM households WHERE id = $1").bind(id).fetch_one(pool).await?)
+}
+
+pub async fn rename_household(pool: &PgPool, id: i64, name: &str) -> Result<Household> {
+    let sql = "UPDATE households SET name = $1 WHERE id = $2 RETURNING id, name, code";
+    Ok(sqlx::query_as(sql).bind(name).bind(id).fetch_one(pool).await?)
+}
+
+/// The household's members, (id, name), first one first.
+pub async fn members(db: impl PgExecutor<'_>, household_id: i64) -> Result<Vec<(i64, String)>> {
+    let sql = "SELECT id, name FROM members WHERE household_id = $1 ORDER BY id";
+    Ok(sqlx::query_as(sql).bind(household_id).fetch_all(db).await?)
 }
 
 pub async fn member_by_token(pool: &PgPool, token: &str) -> Result<Option<Member>> {

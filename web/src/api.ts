@@ -1,4 +1,4 @@
-import type { ActionType, FoodId, FoundTreasure, GameId, GiftResult, PetView, Reaction } from "./types";
+import type { ActionType, FoodId, FoundTreasure, GameId, GiftResult, Household, PetView, Reaction } from "./types";
 
 export class UnauthorizedError extends Error {
   constructor() {
@@ -13,6 +13,17 @@ export class ApiError extends Error {
   ) {
     super(message);
   }
+}
+
+/** The server's own words, when it refused what was typed. */
+export function refusal(e: unknown): string | null {
+  return e instanceof ApiError && (e.status === 400 || e.status === 429) ? e.message : null;
+}
+
+/** What to say when a code wasn't accepted. */
+export function codeError(e: unknown): string {
+  if (e instanceof UnauthorizedError) return "That code doesn't match a household. Check it and try again.";
+  return refusal(e) ?? "Couldn't reach Hammi. Try again.";
 }
 
 type RequestOptions = { method?: string; body?: unknown; token?: string | null };
@@ -38,6 +49,9 @@ async function request<T>(path: string, { method = "GET", body, token }: Request
 }
 
 export const api = {
+  /** The household with this code, and who is in it. */
+  code: (code: string) => request<Household & { members: string[] }>("/api/code", { method: "POST", body: { code } }),
+
   login: (passcode: string, name: string) =>
     request<{ token: string; name: string }>("/api/login", { method: "POST", body: { passcode, name } }),
 
@@ -57,6 +71,11 @@ export const api = {
 
   rename: (token: string, name: string) =>
     request<PetView>("/api/rename", { method: "POST", token, body: { name } }),
+
+  household: (token: string) => request<Household>("/api/household", { token }),
+
+  renameHousehold: (token: string, name: string) =>
+    request<Household>("/api/household", { method: "POST", token, body: { name } }),
 
   pushKey: () => request<{ publicKey: string }>("/api/push/key"),
 

@@ -1,9 +1,12 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState } from "react";
 import { api, UnauthorizedError } from "../api";
 import { disablePush, enablePush, isIos, pushStatus, type PushStatus } from "../push";
 import type { Session } from "../storage";
-import type { PetView } from "../types";
+import type { Household, PetView } from "../types";
 import { HowToPlay } from "./HowToPlay";
+import { Invite } from "./Invite";
+import { NameField } from "./NameField";
+import { Sheet } from "./Sheet";
 
 type Props = {
   session: Session;
@@ -14,33 +17,29 @@ type Props = {
 };
 
 export function Settings({ session, petName, onRenamed, onLogout, onClose }: Props) {
-  const [name, setName] = useState(petName);
-  const [saving, setSaving] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
+  const [household, setHousehold] = useState<Household | null>(null);
+  const [householdError, setHouseholdError] = useState(false);
   const [push, setPush] = useState<PushStatus | "loading">("loading");
   const [pushError, setPushError] = useState<string | null>(null);
 
   useEffect(() => {
-    pushStatus()
+    pushStatus(session.token)
       .then(setPush)
-      .catch(() => setPush("unsupported"));
-  }, []);
+      .catch(() => {
+        setPush("off");
+        setPushError("Couldn't check notifications for this household. Turn them on to try again.");
+      });
+  }, [session.token]);
 
-  const rename = async (e: FormEvent) => {
-    e.preventDefault();
-    const trimmed = name.trim();
-    if (!trimmed || trimmed.length > 16) return setMessage("Pick a name of 1 to 16 characters.");
-    setSaving(true);
-    try {
-      onRenamed(await api.rename(session.token, trimmed));
-      setMessage("Saved!");
-    } catch (err) {
-      if (err instanceof UnauthorizedError) return onLogout();
-      setMessage("Couldn't save the name. Try again.");
-    } finally {
-      setSaving(false);
-    }
-  };
+  useEffect(() => {
+    api
+      .household(session.token)
+      .then(setHousehold)
+      .catch((e) => {
+        if (e instanceof UnauthorizedError) onLogout();
+        else setHouseholdError(true);
+      });
+  }, [session.token, onLogout]);
 
   const togglePush = async () => {
     setPushError(null);
@@ -53,8 +52,7 @@ export function Settings({ session, petName, onRenamed, onLogout, onClose }: Pro
   };
 
   return (
-    <div className="overlay" role="dialog" aria-modal="true" aria-labelledby="settings-title" onClick={onClose}>
-      <section className="card settings" onClick={(e) => e.stopPropagation()}>
+    <Sheet labelledBy="settings-title" className="settings" onClose={onClose}>
         <header>
           <h2 id="settings-title">Settings</h2>
           <button type="button" className="link" onClick={onClose}>
@@ -62,25 +60,27 @@ export function Settings({ session, petName, onRenamed, onLogout, onClose }: Pro
           </button>
         </header>
 
-        <form onSubmit={rename} className="field">
-          <label htmlFor="pet-name">Hamster's name</label>
-          <div className="row">
-            <input
-              id="pet-name"
-              value={name}
-              maxLength={16}
-              autoComplete="off"
-              onChange={(e) => {
-                setName(e.target.value);
-                setMessage(null);
-              }}
+        <NameField
+          label="Hamster's name"
+          value={petName}
+          maxLength={16}
+          onSave={async (name) => onRenamed(await api.rename(session.token, name))}
+          onLogout={onLogout}
+        />
+
+        {household && (
+          <>
+            <NameField
+              label="Household's name"
+              value={household.name}
+              maxLength={32}
+              onSave={async (name) => setHousehold(await api.renameHousehold(session.token, name))}
+              onLogout={onLogout}
             />
-            <button type="submit" className="btn" disabled={saving || name.trim() === petName}>
-              Save
-            </button>
-          </div>
-          {message && <p className="muted small">{message}</p>}
-        </form>
+            <Invite household={household} petName={petName} />
+          </>
+        )}
+        {householdError && <p className="muted small">Couldn't load your household. Open Settings again to retry.</p>}
 
         {push !== "unconfigured" && (
           <div className="field">
@@ -114,7 +114,6 @@ export function Settings({ session, petName, onRenamed, onLogout, onClose }: Pro
             Log out
           </button>
         </div>
-      </section>
-    </div>
+    </Sheet>
   );
 }

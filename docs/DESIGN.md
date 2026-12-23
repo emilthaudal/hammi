@@ -1,6 +1,6 @@
 # Hammi design
 
-Hammi is a pet hamster inspired by the physical Tamagotchi, built as an installable web app (PWA). Each household has one Hammi: everyone who logs in with the household's passcode looks after the same pet, on any device.
+Hammi is a pet hamster inspired by the physical Tamagotchi, built as an installable web app (PWA). Each household has one Hammi: everyone who signs in with the household's code looks after the same pet, on any device.
 
 The game is gentle. Neglect only makes Hammi sad; it never dies, gets sick or runs away, and a sad Hammi cheers up as soon as someone cares for it again. Every adult form is a good outcome.
 
@@ -19,13 +19,37 @@ Deployed as one Railway service from the root `Dockerfile`, plus a Postgres data
 
 ### Data
 
-The schema is in `server/migrations` and is applied at startup. A **household** has a passcode (`code`), a time zone and special days. **Members** are the names people logged in with, spelled exactly as typed. **Sessions** store only the sha256 of the token. A household has one active **pet**: the simulation state is JSON, and its **events** (the diary) are trimmed to the newest 200. **Gifts** belong to a member, **treasures** and **push subscriptions** to the household. Every query is limited to the caller's household.
+The schema is in `server/migrations` and is applied at startup. A **household** has a name, a `code`, a time zone and special days. **Members** are the names people signed in with; a name that differs only in capitals or surrounding spaces is the same member. ("Emil" and "emil" from the SQLite days are still two: the exact spelling wins.) **Sessions** store only the sha256 of the token. A household has one active **pet**: the simulation state is JSON, and its **events** (the diary) are trimmed to the newest 200. **Gifts** belong to a member, **treasures** and **push subscriptions** to the household. Every query is limited to the caller's household.
 
 ### First start
 
 When there are no households yet, the server creates one from `HAMMI_PASSCODE`, `HAMMI_TZ` and `HAMMI_CELEBRATE` before it starts listening. These three are not read after that.
 
 If `LEGACY_SQLITE_PATH` (or `DATABASE_PATH`) is set, the pet and everything around it is imported from that SQLite database, in one transaction, from a copy so the original is never written to. A missing or damaged file, or one without a pet, stops the server and leaves Postgres empty. Only with no path set does the household start with a new egg.
+
+## Signing in
+
+A household has a **code** and an **invite link**, no email or passwords. Whoever has the code can see the members' names, sign in as any of them or add a new one. Signing in gives a long-lived token; the name appears in the diary.
+
+- **Codes** are 8 random characters shown as `XXXX-XXXX`, without the look-alikes 0/O and 1/I/L. Capitals, dashes and spaces don't matter when typing one. The first household keeps `HAMMI_PASSCODE` as its code, which has to match exactly.
+- **Invite link:** `https://<host>/#join=<code>`. The fragment never reaches the server or its logs, and the app removes it from the address bar. Someone who is already in another household is asked before moving, and a device that gets notifications then gets them from the new household. The app tells the server again each time it opens, and Settings says so when that fails.
+- **Settings** shows the code, shares the link and lets any member rename the household. On iPhone the Home Screen app may not share Safari's login, so Settings says it may ask for the code once.
+
+**Wrong codes** are limited in memory, per 10 minutes: 10 from one address (an IPv6 /48 counts as one) and 300 from everyone together. After that the answer is 429, also for a right code. Right codes don't count, and everyone who is signed in is unaffected. An address where someone signed in has used the app since the server started gets 60 instead, whatever the others do, so neither an attack from elsewhere nor a guessing neighbour easily locks a family out at home. Someone new, somewhere new, may have to wait it out. Every wrong code gets the same answer from the same single query.
+
+The address is `X-Real-IP` and nothing else. Railway's edge overwrites it on every request, and takes it from `CF-Connecting-IP` only when Cloudflare's own (IPv4) addresses connect. `CF-Connecting-IP` itself reaches the server unchecked, so anyone who goes around Cloudflare can forge it. If `X-Real-IP` ever were forgeable, the shared limit still holds. An `X-Real-IP` inside [Cloudflare's own ranges](https://www.cloudflare.com/ips) can be any number of visitors, so only the shared limit applies to it.
+
+### New households
+
+Run in the deployed container (`railway ssh`), after the server has started once:
+
+```
+hammi-server new-household "<name>" [--tz Europe/Copenhagen]   makes a household with a new egg, prints its code and invite link
+hammi-server households                                        lists id, name, number of members and creation date, never codes
+hammi-server new-code <household id>                           replaces the household's code, prints the new one and its link
+```
+
+The egg starts hatching at the household's first sign-in. A new code stops the old one and its invite links from working, also `HAMMI_PASSCODE` for the first household; everyone signed in stays signed in. Codes, tokens and names are never logged.
 
 ## Pet state
 
@@ -141,10 +165,13 @@ Milestone pushes (hatched, grew, birthday, special day) are queued through quiet
 
 ## API
 
-All `/api/*` routes except `login`, `health` and `push/key` require `Authorization: Bearer <token>`. JSON field names are camelCase.
+All `/api/*` routes except `code`, `login`, `health` and `push/key` require `Authorization: Bearer <token>`. JSON field names are camelCase.
 
 ```
-POST   /api/login           { passcode, name } → { token, name }      401 on wrong passcode
+POST   /api/code            { code } → { name, code, members: string[] }   the household; 401 on a wrong code, 429 after too many
+POST   /api/login           { passcode, name } → { token, name }      `passcode` is the code; 401 and 429 as above
+GET    /api/household       → { name, code }
+POST   /api/household       { name } → { name, code }                  renames the household, 1–32 chars
 GET    /api/state           → PetView
 POST   /api/action          { type, won?, game?, food? } → { state: PetView, reaction }
 POST   /api/gift            → { item, isNew, state: PetView }          409 if already claimed today
@@ -180,8 +207,6 @@ type PetView = {
 };
 ```
 
-Auth is one shared passcode per household. Logging in with it and a name gives a long-lived token; the name appears in the event log ("Emil fed Hammi a meal").
-
 A request to `/api` that takes longer than 30 s is answered with 503.
 
 ## HTTP
@@ -198,7 +223,8 @@ The service worker keeps the last page and its assets for offline use. It serves
 | `DATABASE_URL` | — | required, Postgres |
 | `LEGACY_SQLITE_PATH` | `DATABASE_PATH` | first start only: SQLite database to import, empty for a new egg. `DATABASE_PATH` is `/data/hammi-v2.db` in the container; without either the server refuses to start |
 | `LEGACY_ALLOW_STALE` | — | first start only: the exact `last_tick` of an old pet to import although it isn't from the last hour. The error that refuses it shows the value; remove it afterwards |
-| `HAMMI_PASSCODE` | — | first start only, and required then |
+| `HAMMI_PASSCODE` | — | first start only, and required then: the first household's code |
+| `PUBLIC_URL` | `https://hammi.thaudal.com` | where the invite link from `new-household` points |
 | `HAMMI_TZ` | `Europe/Copenhagen` | first start only: sleep schedule and quiet hours |
 | `VAPID_PRIVATE_KEY` / `VAPID_PUBLIC_KEY` | — | generate with `hammi-server gen-vapid`; push is disabled when unset |
 | `VAPID_SUBJECT` | `mailto:hammi@example.com` | |
