@@ -46,8 +46,7 @@ export function Album({ token, onClose, onUnauthorized }: Props) {
   });
   const furs = FURS.map((fur) => {
     const raised = (pets ?? []).filter((p) => furOf(p) === fur.id);
-    // A pet from before the colours counts as honey, but doesn't look golden.
-    return { ...fur, pets: raised, body: coat("kid", raised.length && raised.every((p) => !p.fur) ? null : fur.id) };
+    return { ...fur, pets: raised, body: coat("kid", fur.id === "original" ? null : fur.id) };
   });
 
   return (

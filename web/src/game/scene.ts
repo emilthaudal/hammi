@@ -439,7 +439,8 @@ export class Scene {
   /** An arm around the other one, from this edge of the body. */
   private drawArm(f: Frame, body: S.Body, edge: number, flip: boolean) {
     const { cx, eyeY } = body.face;
-    const fur = body.frames[0].data[(eyeY - 2) * body.frames[0].w + cx];
+    // Without a fur colour, the shade at the top of its head.
+    const fur = body.fur ?? body.frames[0].data[(eyeY - 2) * body.frames[0].w + cx];
     const arm = { ...S.arm, data: S.arm.data.map((v) => (v === 0 ? fur : v)) };
     blit(f, arm, edge - 3, GROUND - 6, flip);
   }
