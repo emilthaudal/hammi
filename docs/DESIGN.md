@@ -150,14 +150,14 @@ Every new egg has a `fur`, picked by the server when the egg is laid and kept fo
 
 | `fur` | Chance | Markings |
 |---|---|---|
-| `honey` | 26% | the original look |
+| `honey` | 26% | golden, where the original look is grey |
 | `snow` | 22% | white all over |
 | `cocoa` | 22% | brown with a light face and tummy |
 | `marmalade` | 18% | orange with stripes at the sides |
-| `cookie` | 8% | dark ears, grey round the eyes and on the tummy |
+| `cookie` | 8% | dark ears, blue-grey round the eyes and on the tummy |
 | `midnight` | 4% | night blue with a light face and little stars |
 
-Pets from before the colours have none, and look like `honey`. An app that doesn't know a colour also shows `honey`.
+Pets from before the colours have none and keep the original look, without a tint; the album counts them as `honey`. An app that doesn't know a colour also shows the original look. What the secret forms wear has colours of its own: pink petals, a lavender nightcap, a red scarf and a red cape.
 
 ### The album
 
