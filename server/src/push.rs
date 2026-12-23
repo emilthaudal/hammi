@@ -41,7 +41,7 @@ impl Pusher {
         msg.set_payload(ContentEncoding::Aes128Gcm, &payload);
         msg.set_vapid_signature(sig.build()?);
         msg.set_ttl(12 * 3600);
-        let req: http::Request<Vec<u8>> = request_builder::build_request(msg.build()?);
+        let req = request_builder::build_request::<Vec<u8>>(msg.build()?);
 
         let mut out = self.http.post(req.uri().to_string()).body(req.body().clone());
         for (k, v) in req.headers() {

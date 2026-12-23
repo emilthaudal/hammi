@@ -182,6 +182,14 @@ type PetView = {
 
 Auth is one shared passcode per household. Logging in with it and a name gives a long-lived token; the name appears in the event log ("Emil fed Hammi a meal").
 
+A request to `/api` that takes longer than 30 s is answered with 503.
+
+## HTTP
+
+The server serves the built web app too. Vite's hashed files under `/assets` are cached for ever (`immutable`), and a missing one is a 404. Every other static path is `no-cache`, and a path that isn't a file gets `index.html`. Text responses over 1 KB are compressed, images are not. Every response has `nosniff`, `Referrer-Policy: no-referrer` and a `Content-Security-Policy` that only allows the app's own origin and no framing.
+
+The service worker keeps the last page and its assets for offline use. It serves hashed assets from that cache without asking the server again, and drops those of older builds when it sees a new page.
+
 ## Configuration
 
 | Env var | Default | |
