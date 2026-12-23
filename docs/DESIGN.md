@@ -13,7 +13,13 @@ server/  Rust (axum + Postgres) — owns the game, serves the API and web/dist
 
 The server is authoritative. It ticks every household's pet once a minute whether or not anyone has the app open, and sends Web Push notifications. The client renders state, sends actions, and runs the mini-game locally (it reports only the result).
 
-Postgres is the source of truth; the server keeps no pet in memory. Every request and every tick is one transaction that locks the household's pet row, brings the pet up to now, applies the change and saves it, so two servers can briefly run side by side during a deploy. What to push is decided and saved in that transaction and sent after it commits: a push can be lost in a crash, but is never sent twice.
+Postgres is the source of truth; the server keeps no pet in memory. Every action and every tick is one transaction that locks the household's pet row, brings the pet up to now, applies the change and saves it, so two servers can briefly run side by side during a deploy. What to push is decided and saved in that transaction and sent after it commits: a push can be lost in a crash, but is never sent twice.
+
+**Looking saves nothing.** Every open app asks for the state every 5 seconds. What the pet needs follows from the saved pet and the time, so `GET /api/state` reads the pet without locking it, brings it up to now in memory and answers. It decides nothing that is up to chance, and what it shows was saved, or follows from that and the time. When something has happened since the last save (it hatched, grew, fell asleep, woke up, made a dropping, had a birthday, or has something to pick up from a visit), the look takes the same path as an action instead: it locks the pet, saves what happened and shows that. So hatching is seen at once, and written down once, whoever looks.
+
+The ticker saves every pet once a minute. When nothing but time has passed and there is nothing to push, it doesn't wait for the disk (`synchronous_commit = off`): a crash of Postgres can lose that save, and the next tick then works out the same again. Everything else is on disk before the answer or the push goes out.
+
+The app ignores the answer to a look when an action was answered while it was under way, because it may be from before that action.
 
 The server closes a database connection that has been idle for 30 seconds. A network can drop connections without closing them, and the ticker would otherwise try the dead ones one a minute while no pet moves on.
 
@@ -200,7 +206,7 @@ Now and then someone drops by, from the Meadow or a friend's pet (not an egg), a
 
 **A friend's pet** is only a picture of it, taken when it comes: at home it stays as it is, and can be looked after as always. Its own diary says where it went ("Pip went to see Hammi at Home").
 
-**No news of who was looking.** Every request moves the pet forward, so whatever a friend hears must not depend on when that happens. The chance of a visit is rolled once per clock minute, by whatever enters it first; a visit counts from that whole minute; and its line reaches the friend 2 minutes later, with that time on it, when the ticker has been by in any case. A hug's line keeps to the time the visit was due to end, plus the same 2 minutes, also when the lights went out before. What remains is coarse: a hug says that someone was there during that visit, and a next visit that the last present was opened.
+**No news of who was looking.** Actions move the pet forward, and so does a look when something has happened, so whatever a friend hears must not depend on when that is. The chance of a visit is rolled once per clock minute, by whatever saves the pet first in it; a visit counts from that whole minute; and its line reaches the friend 2 minutes later, with that time on it, when the ticker has been by in any case. A hug's line keeps to the time the visit was due to end, plus the same 2 minutes, also when the lights went out before. What remains is coarse: a hug says that someone was there during that visit, and a next visit that the last present was opened.
 
 **A hug.** While someone is here, a Hug button beside the line below the device lets Hammi hug them, with an animation for both. The first hug of a visit gives Hammi 10 fun and a diary line; a friend's pet gets the same at home, once the visit was due to end. Hugs after that only play the animation. It doesn't wake anyone, count as care or grant a wish. A visitor from the Meadow is always happy already. The app never says how the visiting pet is doing, or that a hug was missed. Tapping the screen still cuddles Hammi itself.
 
@@ -269,7 +275,7 @@ All run on the client and report a score of 0–5 as `won`. Choosing Play opens 
 
 ## Surprises
 
-**Wishes.** While Hammi is awake between 09:00 and 20:00 local and has no wish, each minute there is a 1-in-240 chance (about one wish every four hours) that it starts wishing for one of: `meal` (only if fullness < 80), `snack`, `play` (only if energy > 20), `clean` (only if poops > 0), `pet`. A wish lasts 2 hours, then fades with no penalty. Doing the wished-for action (with a non-refused reaction) grants it: extra fun +15, reaction `delighted` instead of the normal one, and a diary line "Emil granted Hammi's wish for a snack".
+**Wishes.** While Hammi is awake between 09:00 and 20:00 local and has no wish, each clock minute there is one 1-in-240 chance, however often anyone looks (about one wish every four hours), that it starts wishing for one of: `meal` (only if fullness < 80), `snack`, `play` (only if energy > 20), `clean` (only if poops > 0), `pet`. A wish lasts 2 hours, then fades with no penalty. Doing the wished-for action (with a non-refused reaction) grants it: extra fun +15, reaction `delighted` instead of the normal one, and a diary line "Emil granted Hammi's wish for a snack".
 
 **Daily gift.** Once per local day per member, Hammi has found something. `POST /api/gift` claims it, with the same `pet` rule as actions: the server picks one of 20 treasures (`acorn`, `sunflower`, `pebble`, `clover`, `feather`, `button`, `shell`, `ribbon`, `star`, `key`, `berry`, `leaf`, `marble`, `bell`, `heartstone`, `crown`, `mushroom`, `teacup`, `pinwheel`, `lantern`). `crown` is rare (2%); otherwise items not yet in the treasure box are favoured (70% when any remain). The app says how many treasures it can draw (`known`, in the order above); without it the server sticks to the first 16, with the odds they always had. The treasure box is shared by the household.
 
