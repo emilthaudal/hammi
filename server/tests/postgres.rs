@@ -824,7 +824,7 @@ async fn the_live_pet_is_offered_an_egg_quietly_and_moves_with_everything() {
 
     // Once hatched, the new pet has no second gift today and doesn't announce the special day again.
     sqlx::query(
-        "UPDATE pets SET pet = pet || jsonb_build_object('egg_found_at', now() - interval '6 minutes', 'last_tick', now() - interval '1 minute')
+        "UPDATE pets SET pet = pet || jsonb_build_object('egg_found_at', now() - interval '6 minutes', 'last_tick', now() - interval '1 minute', 'takes_after', null)
          WHERE household_id = $1 AND moved_to_meadow_at IS NULL",
     )
     .bind(household)
@@ -930,7 +930,7 @@ async fn a_meadow_belongs_to_one_household() {
     assert_eq!(server.post(&ada, &format!("meadow/{id}/cuddle"), json!({})).await.0, 404, "not in the Meadow yet");
     assert_eq!(server.post(&ada, "egg", json!({ "pet": id, "name": "Pip" })).await.0, 200);
 
-    assert_eq!(server.get(&bo, "meadow").await, json!({ "pets": [] }));
+    assert_eq!(server.get(&bo, "meadow").await["pets"], json!([]));
     assert_eq!(server.get(&bo, &format!("meadow/{id}")).await, json!({ "events": [] }));
     assert_eq!(server.post(&bo, &format!("meadow/{id}/cuddle"), json!({})).await.0, 404);
     assert_eq!(server.post("nonsense", &format!("meadow/{id}/cuddle"), json!({})).await.0, 401);
@@ -1006,6 +1006,218 @@ async fn the_album_has_a_households_own_pets_at_home_and_in_the_meadow() {
     assert_eq!(album(&ada).await, [stella, nibbles(false), json!(["Pip", null, null, fur, true])]);
     assert_eq!(album(&bo).await.len(), 1);
     assert_eq!(active_pet(&pg, b).await.1["name"], "Nibbles");
+}
+
+#[tokio::test]
+async fn a_database_from_before_visitors_loads_unchanged() {
+    let (url, pg) = database().await;
+    // Only the first migration, as production has it.
+    let dir = tempfile::tempdir().unwrap();
+    let first = "0001_households.sql";
+    std::fs::copy(format!("{}/migrations/{first}", env!("CARGO_MANIFEST_DIR")), dir.path().join(first)).unwrap();
+    sqlx::migrate::Migrator::new(dir.path()).await.unwrap().run(&pg).await.unwrap();
+    let old = live_pet();
+    let household = add_household(&pg, "a", &old).await;
+    sqlx::raw_sql(
+        "INSERT INTO members (household_id, name) SELECT id, 'Emil' FROM households;
+         INSERT INTO gifts SELECT id, '2026-05-02', 'acorn' FROM members;
+         INSERT INTO treasures SELECT household_id, unnest(ARRAY['acorn', 'crown']), 3, id, '2026-05-02T10:00:00Z' FROM members;",
+    )
+    .execute(&pg)
+    .await
+    .unwrap();
+    let tables = async || -> Value {
+        let sql = "SELECT jsonb_build_array((SELECT jsonb_agg(g) FROM gifts g), (SELECT jsonb_agg(t ORDER BY item) FROM treasures t),
+                   (SELECT jsonb_agg(m) FROM members m), (SELECT jsonb_agg(h) FROM households h))";
+        sqlx::query_scalar(sql).fetch_one(&pg).await.unwrap()
+    };
+    let before = tables().await;
+
+    let server = Server::start(&url, &[]).await;
+    let token = server.login("a", "Emil").await;
+    let state = server.get(&token, "state").await;
+    for nothing in ["visitor", "presentFrom", "patch", "habit"] {
+        assert_eq!(state[nothing], Value::Null, "{nothing}");
+    }
+    assert_eq!(server.post(&token, "present", json!({})).await.0, 409);
+    assert_eq!(server.get(&token, "meadow").await, json!({ "pets": [], "decorations": [] }));
+    let (_, saved, _) = active_pet(&pg, household).await;
+    for same in ["name", "created_at", "hatched_at", "form", "care", "favourite_food", "favourite_known", "birthdays"] {
+        for (key, value) in old[same].as_object().into_iter().flatten() {
+            assert_eq!(&saved[same][key], value, "{same} {key}");
+        }
+        assert!(old[same].is_object() || saved[same] == old[same], "{same}");
+    }
+    assert_eq!((&saved["takes_after"], &saved["visit"]), (&Value::Null, &Value::Null));
+    assert_eq!(tables().await, before);
+    assert!(!server.log().contains("ERROR"), "{}", server.log());
+
+    // An empty Meadow stays quiet over a long time too.
+    let long_ago = json!({ "last_tick": Utc::now() - chrono::Duration::days(40) });
+    sqlx::query("UPDATE pets SET pet = pet || $1").bind(long_ago).execute(&pg).await.unwrap();
+    assert_eq!(server.get(&token, "state").await["presentFrom"], Value::Null);
+}
+
+/// Change some fields of the pet at home.
+async fn set_pet(pg: &PgPool, household: i64, fields: Value) {
+    let sql = "UPDATE pets SET pet = pet || $1 WHERE household_id = $2 AND moved_to_meadow_at IS NULL";
+    sqlx::query(sql).bind(fields).bind(household).execute(pg).await.unwrap();
+}
+
+/// Send the same requests to both servers while they all wait for the household's pet. Returns the sorted statuses.
+async fn all_at_once(pg: &PgPool, household: i64, requests: Vec<reqwest::RequestBuilder>) -> Vec<u16> {
+    let mut hold = pg.begin().await.unwrap();
+    let sql = "SELECT 1 FROM pets WHERE household_id = $1 AND moved_to_meadow_at IS NULL FOR UPDATE";
+    sqlx::query(sql).bind(household).execute(&mut *hold).await.unwrap();
+    let count = requests.len() as i64;
+    let mut sent = tokio::task::JoinSet::new();
+    for req in requests {
+        sent.spawn(async move { req.send().await.unwrap().status().as_u16() });
+    }
+    while waiting(pg).await < count {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    hold.commit().await.unwrap();
+    let mut statuses = sent.join_all().await;
+    statuses.sort();
+    statuses
+}
+
+#[tokio::test]
+async fn a_long_downtime_brings_one_visit_and_one_present() {
+    let (url, pg) = database().await;
+    Server::start(&url, &[]).await.stop().await;
+    let mut pet = live_pet();
+    pet["last_tick"] = json!(Utc::now() - chrono::Duration::days(60));
+    let household = add_household(&pg, "a", &pet).await;
+    let mut stella = live_pet();
+    stella["name"] = json!("Stella");
+    stella["fur"] = json!("midnight");
+    add_pet(&pg, household, &stella, true).await;
+    let visits = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE text LIKE 'Stella came by%'").fetch_one(&pg).await.unwrap()
+    };
+
+    // Both catch up at the same time.
+    let servers = tokio::join!(Server::start(&url, &[]), Server::start(&url, &[]));
+    let servers = [servers.0, servers.1];
+    let tokens = [servers[0].login("a", "Emil").await, servers[1].login("a", "Maja").await];
+    assert_eq!(visits().await, 1);
+    let state = servers[0].get(&tokens[0], "state").await;
+    assert_eq!((&state["visitor"], &state["presentFrom"]), (&Value::Null, &json!("Stella")));
+
+    // It waits through a restart, for whoever comes first, and only once.
+    let [one, two] = servers;
+    one.stop().await;
+    let servers = [Server::start(&url, &[]).await, two];
+    let open = |i: usize| reqwest::Client::new().post(format!("{}/api/present", servers[i % 2].base)).bearer_auth(&tokens[i % 2]);
+    assert_eq!(all_at_once(&pg, household, (0..8).map(open).collect()).await, [200, 409, 409, 409, 409, 409, 409, 409]);
+    let box_ = servers[0].get(&tokens[0], "treasures").await["items"].clone();
+    assert_eq!((box_.as_array().unwrap().len(), &box_[0]["count"]), (1, &json!(1)));
+    assert!(["daisychain", "pinecone", "nest", "dandelion"].contains(&box_[0]["item"].as_str().unwrap()));
+    let opened: Vec<String> =
+        sqlx::query_scalar("SELECT text FROM events WHERE text LIKE '% opened Stella''s present: %'").fetch_all(&pg).await.unwrap();
+    assert_eq!(opened.len(), 1);
+
+    // Everyone still has today's own gift, and nobody comes back within days.
+    for (server, token) in servers.iter().zip(&tokens) {
+        let state = server.get(token, "state").await;
+        assert_eq!(state["giftAvailable"], true);
+        let gift = json!({ "pet": state["id"], "known": 24 });
+        assert_eq!(server.post(token, "gift", gift.clone()).await.0, 200);
+        assert_eq!(server.post(token, "gift", gift).await.0, 409);
+    }
+    assert_eq!(visits().await, 1);
+}
+
+#[tokio::test]
+async fn a_visitor_is_seen_goes_home_when_the_lights_go_out_and_its_present_outlives_the_pet() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let household = add_household(&pg, "a", &live_pet()).await;
+    let mut stella = live_pet();
+    stella["name"] = json!("Stella");
+    stella["secret_form"] = json!("starry");
+    add_pet(&pg, household, &stella, true).await;
+    let other = add_household(&pg, "b", &live_pet()).await;
+    let (token, bo) = (server.login("a", "Emil").await, server.login("b", "Bo").await);
+    let visitor: i64 =
+        sqlx::query_scalar("SELECT id FROM pets WHERE moved_to_meadow_at IS NOT NULL").fetch_one(&pg).await.unwrap();
+    let visit = json!({ "visitor": visitor, "until": Utc::now() + chrono::Duration::hours(1), "opened": false });
+    set_pet(&pg, household, json!({ "visit": visit })).await;
+
+    let state = server.get(&token, "state").await;
+    assert_eq!((&state["visitor"]["name"], &state["visitor"]["secretForm"]), (&json!("Stella"), &json!("starry")));
+    assert_eq!(state["presentFrom"], Value::Null, "the present is for when it has left");
+    assert_eq!(server.post(&token, "present", json!({})).await.0, 409);
+    let id = state["id"].clone();
+    let dark = server.post(&token, "action", json!({ "type": "lights", "pet": id })).await.1["state"].clone();
+    assert_eq!((&dark["visitor"], &dark["presentFrom"]), (&Value::Null, &json!("Stella")));
+
+    // Another household sees nothing of it.
+    assert_eq!(server.get(&bo, "state").await["presentFrom"], Value::Null);
+    assert_eq!(server.post(&bo, "present", json!({})).await.0, 409);
+
+    let (status, egg) = server.post(&token, "egg", json!({ "pet": id, "name": "Pip" })).await;
+    assert_eq!((status, &egg["presentFrom"]), (StatusCode::OK, &Value::Null));
+    let hatched = json!({ "egg_found_at": Utc::now() - chrono::Duration::minutes(6) });
+    set_pet(&pg, household, hatched).await;
+    assert_eq!(server.get(&token, "state").await["presentFrom"], "Stella");
+    let (status, present) = server.post(&token, "present", json!({})).await;
+    assert_eq!((status, &present["isNew"], &present["state"]["presentFrom"]), (StatusCode::OK, &json!(true), &Value::Null));
+    assert_eq!(active_pet(&pg, other).await.1["visit"], Value::Null);
+}
+
+#[tokio::test]
+async fn decorating_together_never_loses_a_treasure() {
+    let (url, pg) = database().await;
+    let servers = [Server::start(&url, &[]).await, Server::start(&url, &[]).await];
+    let household = add_household(&pg, "a", &adult(Utc::now())).await;
+    add_household(&pg, "b", &adult(Utc::now())).await;
+    let tokens = [servers[0].login("a", "Emil").await, servers[1].login("a", "Maja").await];
+    let bo = servers[0].login("b", "Bo").await;
+    sqlx::query(
+        "INSERT INTO treasures SELECT $1, unnest(ARRAY['acorn', 'bell', 'crown']), 2, id, now() FROM members WHERE name = 'Emil'",
+    )
+    .bind(household)
+    .execute(&pg)
+    .await
+    .unwrap();
+    let treasures = servers[0].get(&tokens[0], "treasures").await;
+
+    // Both place, move and take back the same three, over and over.
+    let mut requests = tokio::task::JoinSet::new();
+    for i in 0..60_usize {
+        let item = ["acorn", "bell", "crown"][i % 3];
+        let at = if i % 5 == 4 { Value::Null } else { json!([i * 10, 1000 - i]) };
+        let req = reqwest::Client::new().post(format!("{}/api/decorate", servers[i % 2].base)).bearer_auth(&tokens[i % 2]);
+        let req = req.json(&json!({ "item": item, "at": at }));
+        requests.spawn(async move { req.send().await.unwrap().status().as_u16() });
+    }
+    assert_eq!(requests.join_all().await, [200; 60]);
+    assert_eq!(servers[1].get(&tokens[1], "treasures").await, treasures);
+
+    for (i, item) in ["acorn", "bell", "crown"].iter().enumerate() {
+        servers[0].post(&tokens[0], "decorate", json!({ "item": item, "at": [i, 1000] })).await;
+    }
+    let (_, res) = servers[1].post(&tokens[1], "decorate", json!({ "item": "bell", "at": null })).await;
+    let left = json!([{ "item": "acorn", "x": 0, "y": 1000 }, { "item": "crown", "x": 2, "y": 1000 }]);
+    assert_eq!(res["decorations"], left, "each stands there once");
+
+    // Only what the household has, only inside the Meadow, and only its own.
+    let place = async |token: &str, body: Value| servers[0].post(token, "decorate", body).await.0.as_u16();
+    assert_eq!(place(&tokens[0], json!({ "item": "marble", "at": [1, 1] })).await, 404);
+    assert_eq!(place(&tokens[0], json!({ "item": "acorn", "at": [1001, 0] })).await, 400);
+    assert_eq!(place(&tokens[0], json!({ "item": "acorn", "at": [0, -1] })).await, 400);
+    for at in [json!([1, 1]), Value::Null] {
+        assert_eq!(place(&tokens[0], json!({ "item": "acorn\0", "at": at })).await, 400);
+    }
+    assert_eq!(place(&bo, json!({ "item": "acorn", "at": [1, 1] })).await, 404);
+    assert_eq!(place(&bo, json!({ "item": "acorn", "at": null })).await, 200);
+    assert_eq!(place("nonsense", json!({ "item": "acorn", "at": null })).await, 401);
+    assert_eq!(servers[0].get(&bo, "meadow").await["decorations"], json!([]));
+    assert_eq!(servers[0].get(&tokens[0], "meadow").await["decorations"], left);
+    assert_eq!(servers[0].get(&tokens[0], "treasures").await, treasures);
 }
 
 #[tokio::test]

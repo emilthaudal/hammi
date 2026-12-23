@@ -19,7 +19,7 @@ Deployed as one Railway service from the root `Dockerfile`, plus a Postgres data
 
 ### Data
 
-The schema is in `server/migrations` and is applied at startup. A **household** has a name, a `code`, a time zone and special days. **Members** are the names people signed in with; a name that differs only in capitals or surrounding spaces is the same member. ("Emil" and "emil" from the SQLite days are still two: the exact spelling wins.) **Sessions** store only the sha256 of the token. A household has one active **pet**: the simulation state is JSON, and its **events** (the diary) are trimmed to the newest 200. Pets with `moved_to_meadow_at` set live in the Meadow (see New eggs and the Meadow); a partial unique index allows only one without it per household. **Gifts** belong to a member, **treasures** and **push subscriptions** to the household. Every query is limited to the caller's household.
+The schema is in `server/migrations` and is applied at startup. A **household** has a name, a `code`, a time zone and special days. **Members** are the names people signed in with; a name that differs only in capitals or surrounding spaces is the same member. ("Emil" and "emil" from the SQLite days are still two: the exact spelling wins.) **Sessions** store only the sha256 of the token. A household has one active **pet**: the simulation state is JSON, and its **events** (the diary) are trimmed to the newest 200. Pets with `moved_to_meadow_at` set live in the Meadow (see New eggs and the Meadow); a partial unique index allows only one without it per household. **Gifts** belong to a member; **treasures**, **decorations** and **push subscriptions** to the household. Every query is limited to the caller's household.
 
 ### First start
 
@@ -138,6 +138,34 @@ The diary line ("A new egg turned up beside Hammi 🥚") and the push come from 
 
 **What carries over:** the treasure box, and the daily gift, which stays one per member per day even with a new pet. Birthdays, special days, wishes and notifications follow the current pet.
 
+### Family traits
+
+An egg laid when a pet moves to the Meadow has a 60% chance of taking after someone who lives there, picked at random (`takes_after` in the pet's JSON). It is one small thing, only for looks and fun, never a stat:
+
+| Trait | When the elder has it | Shows |
+|---|---|---|
+| the same favourite food | it was found out | the line when the favourite is discovered ends in "just like Stella's!" |
+| a patch in the elder's colour over one ear (`patch`) | the egg has another colour | from hatching, with a diary line |
+| the habit of the elder's `form` (`habit`): stuffs its cheeks, makes a little dash, washes its face, blows a heart | it grew up | from kid on, with a diary line; now and then on the LCD |
+
+One of those that apply is picked, all equally likely. It is told once, in that one line. Until it shows, the API says null. The egg's own `fur` is picked as always, and a patch doesn't count in the album, so rare colours stay rare. Eggs and pets from before this have no trait, and the first egg of a household has nobody to take after.
+
+### Visitors
+
+Now and then someone from the Meadow drops by: each minute between 9 and 18 local time there is a 1-in-1500 chance, but not within 4 days of the last visit, so about once a week. Never while Hammi is an egg, asleep, woken from its sleep, low on energy (30 or less) or in the dark. The visitor potters about beside Hammi for 2 hours, or until Hammi falls asleep or the lights go out, and is away from the Meadow meanwhile. A diary line says it came. There is no push.
+
+When it leaves, it leaves a **present for the household**. It waits as long as it takes, also through a new egg (it comes back into view once that hatches), and whoever opens it first gets their name on it (`POST /api/present`; for anyone after that it is a 409).
+
+The latest visit is all that is stored (`visit` in the pet's JSON: who, until when, and whether the present is opened), and the next one can't begin before the present is opened. So there is never more than one visitor or one present, also after the server was down for months.
+
+**Next to the daily gift.** They are separate: the daily gift is one per member per day from Hammi, the visitor's present is one per visit for everyone together, and neither uses up or delays the other. The app shows one at a time, in the same place, today's gift first. During a visit the LCD has no room for the egg, the cake and the present; their lines below the device stay.
+
+### Decorations
+
+Any member can put the household's treasures in the Meadow, move them and take them back, with **Decorate** below the scene. Tapping a treasure puts it in view; after that it is dragged, moved with a tap on another spot, or with the arrow keys (Delete takes it back). Each kind can stand there once.
+
+A treasure never leaves the treasure box: `decorations` only says where it stands, in thousandths from left to right and from the hills to the front, so it holds for every screen and a growing Meadow. Of two people moving the same one, the last wins. The app shows a change at once and saves them one by one; one that can't be saved goes back, with a line that says so.
+
 ## Actions
 
 All actions are `POST /api/action` with `{ "type": ..., ... }`. `pet` is the id of the pet the action is meant for; if that one has moved to the Meadow the answer is 409 and the new egg is left alone. Without `pet` (older versions of the app) the action goes to the current pet as long as no pet of the household has moved to the Meadow; after that it is 409 too, so an old app never touches a pet it doesn't know about. Reopening it loads the new version. Each returns the new state plus a `reaction` the client animates.
@@ -191,7 +219,9 @@ All run on the client and report a score of 0–5 as `won`. Choosing Play opens 
 
 **Wishes.** While Hammi is awake between 09:00 and 20:00 local and has no wish, each minute there is a 1-in-240 chance (about one wish every four hours) that it starts wishing for one of: `meal` (only if fullness < 80), `snack`, `play` (only if energy > 20), `clean` (only if poops > 0), `pet`. A wish lasts 2 hours, then fades with no penalty. Doing the wished-for action (with a non-refused reaction) grants it: extra fun +15, reaction `delighted` instead of the normal one, and a diary line "Emil granted Hammi's wish for a snack".
 
-**Daily gift.** Once per local day per member, Hammi has found something. `POST /api/gift` claims it, with the same `pet` rule as actions: the server picks one of 16 treasures (`acorn`, `sunflower`, `pebble`, `clover`, `feather`, `button`, `shell`, `ribbon`, `star`, `key`, `berry`, `leaf`, `marble`, `bell`, `heartstone`, `crown`). `crown` is rare (2%); otherwise items not yet in the treasure box are favoured (70% when any remain). The treasure box is shared by the household.
+**Daily gift.** Once per local day per member, Hammi has found something. `POST /api/gift` claims it, with the same `pet` rule as actions: the server picks one of 20 treasures (`acorn`, `sunflower`, `pebble`, `clover`, `feather`, `button`, `shell`, `ribbon`, `star`, `key`, `berry`, `leaf`, `marble`, `bell`, `heartstone`, `crown`, `mushroom`, `teacup`, `pinwheel`, `lantern`). `crown` is rare (2%); otherwise items not yet in the treasure box are favoured (70% when any remain). The app says how many treasures it can draw (`known`, in the order above); without it the server sticks to the first 16, with the odds they always had. The treasure box is shared by the household.
+
+Four more (`daisychain`, `pinecone`, `nest`, `dandelion`) only come from visitors, who favour the ones not found yet in the same way.
 
 **Birthdays.** Every 7 days after hatching Hammi has a birthday: a diary line, a milestone push ("Hammi is 2 weeks old today! 🎂") and `celebration` is set for that local day.
 
@@ -227,12 +257,14 @@ GET    /api/household       → { name, code }
 POST   /api/household       { name } → { name, code }                  renames the household, 1–32 chars
 GET    /api/state           → PetView
 POST   /api/action          { type, pet?, won?, game?, food? } → { state: PetView, reaction }  409 if `pet` has moved to the Meadow
-POST   /api/gift            { pet? } → { item, isNew, state: PetView } 409 if already claimed today, or as for action
-GET    /api/album           → { pets: { id, name, form, secretForm, fur, hatchedAt, movedAt, favouriteFood }[] }  every hatched pet, first one first; movedAt is null for the one at home
+POST   /api/gift            { pet?, known? } → { item, isNew, state: PetView } 409 if already claimed today, or as for action
+POST   /api/present         → { item, isNew, state: PetView }          a visitor's present; 409 if there is none (any more)
+GET    /api/album           → { pets: { id, name, form, secretForm, fur, patch, hatchedAt, movedAt, favouriteFood }[] }  every hatched pet, first one first; movedAt is null for the one at home
 GET    /api/treasures       → { items: { item, count, firstFoundBy, firstFoundAt }[] }  found items only
 POST   /api/rename          { name, pet? } → PetView                   1–16 chars, not only invisible ones; 409 as for action
 POST   /api/egg             { pet, name } → PetView                    `pet` moves to the Meadow; 409 if it already has, or no egg is offered
-GET    /api/meadow          → { pets }  the same as in the album, but only those in the Meadow
+GET    /api/meadow          → { pets, decorations: { item, x, y }[] }  pets as in the album, but only those in the Meadow; x and y are 0–1000
+POST   /api/decorate        { item, at: [x, y] | null } → { decorations }  places, moves or (null) takes back; 404 if the household doesn't have the treasure
 GET    /api/meadow/{id}     → { events }                               the newest 500 diary lines, newest first
 POST   /api/meadow/{id}/cuddle → { events }                            404 if this household has no such pet there
 GET    /api/push/key        → { publicKey }                            VAPID public key, base64url
@@ -249,6 +281,8 @@ type PetView = {
   form: "chonky" | "zoomy" | "fluffy" | "snuggly" | null;
   secretForm: "blossom" | "dreamy" | "curious" | "starry" | null; // shown instead of form
   fur: "honey" | "snow" | "cocoa" | "marmalade" | "cookie" | "midnight" | null; // null in an egg and in pets from before the colours
+  patch: (a fur) | null;      // see Family traits, once it shows
+  habit: (a form) | null;
   hatchesAt: string | null;   // ISO 8601, only while egg
   ageDays: number;            // days since hatching, fractional
   fullness: number;           // 0–100 integers
@@ -266,6 +300,8 @@ type PetView = {
   giftAvailable: boolean;     // for the requesting player
   favouriteFood: "seeds" | "carrot" | "corn" | "sunflower" | "strawberry" | "peanut" | null; // once discovered
   eggOffered: boolean;        // a new egg is waiting
+  visitor: (a pet as in the album) | null; // here from the Meadow right now
+  presentFrom: string | null; // the name of the visitor whose present is waiting
 };
 ```
 

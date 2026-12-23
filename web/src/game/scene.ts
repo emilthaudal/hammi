@@ -1,3 +1,4 @@
+import { critter, drawCritter, live, type Critter } from "./critter";
 import type { ActionType, FoodId, GameId, PetView, Reaction, TreasureId } from "../types";
 import { foodById, foodsOf } from "./foods";
 import { drawText, textWidth } from "./font";
@@ -28,6 +29,8 @@ type ActiveReaction = {
   poops: number;
   item?: TreasureId;
   isNew?: boolean;
+  /** The lid of the present that is being opened. */
+  lid?: Bitmap;
 };
 
 const DURATION: Record<SceneReaction, number> = {
@@ -67,7 +70,13 @@ const POOPS: [number, number][] = [
   [42, 20],
   [36, 20],
 ];
-const PRESENT_Y = GROUND - S.presentLid.h - S.presentBox.h;
+const BOX_Y = GROUND - S.presentBox.h;
+const PRESENT_Y = BOX_Y - S.presentLid.h;
+/** How much of a visitor stays in view when it steps aside for a reaction. */
+const PEEK = 12;
+/** Now and then a pet shows the habit it has from someone in the Meadow. */
+const HABIT_EVERY_MS = 14_000;
+const HABIT_MS = 1800;
 
 // The walk to the Meadow: a last happy hop, off to the right, and then the new egg.
 const FAREWELL_HOP_MS = 1300;
@@ -92,6 +101,8 @@ export class Scene {
   private reaction: ActiveReaction | null = null;
   /** The pet that is walking off to the Meadow; `start` is set by the first frame that shows it. */
   private leaving: { pet: PetView; start: number | null } | null = null;
+  /** Who is visiting from the Meadow, until it has walked out of view again. */
+  private guest: Critter | null = null;
   private game: MiniGame | null = null;
   private gameStart = 0;
   private hint: GameId | null = null;
@@ -119,6 +130,7 @@ export class Scene {
   setPet(p: PetView) {
     const prev = this.pet;
     this.pet = p;
+    if (p.visitor && p.visitor.id !== this.guest?.id) this.guest = { ...critter(p.visitor.id, S.adultBody(p.visitor), -1), x: W };
     if (prev && p.id > prev.id) {
       this.leaving = { pet: prev, start: null };
       this.reaction = null;
@@ -135,10 +147,11 @@ export class Scene {
     if (this.reaction) this.reaction.food = food ?? (action === "snack" ? "sunflower" : "seeds");
   }
 
-  applyGift(state: PetView, item: TreasureId, isNew: boolean) {
+  applyGift(state: PetView, item: TreasureId, isNew: boolean, fromVisitor: boolean) {
     this.setMode("idle");
     this.setPet(state);
-    this.reaction = { kind: "gift", start: performance.now(), dur: DURATION.gift, poops: state.poops, item, isNew };
+    const lid = fromVisitor ? S.flowerLid : S.presentLid;
+    this.reaction = { kind: "gift", start: performance.now(), dur: DURATION.gift, poops: state.poops, item, isNew, lid };
   }
 
   react(kind: SceneReaction, action?: ActionType, poops = this.pet?.poops ?? 0) {
@@ -259,10 +272,16 @@ export class Scene {
     return false;
   }
 
-  /** Whether a tap at this screen position lands on today's present. */
+  /** The lid of the present on the screen: today's first, then the one a visitor left. During a visit there's no room. */
+  private presentLid(p: PetView): Bitmap | null {
+    if (this.guest) return null;
+    return p.giftAvailable ? S.presentLid : p.presentFrom ? S.flowerLid : null;
+  }
+
+  /** Whether a tap at this screen position lands on the present. */
   hitsPresent(fx: number, fy: number): boolean {
     const p = this.pet;
-    if (!p?.giftAvailable || this.mode !== "idle" || p.stage === "egg" || p.lightsOff) return false;
+    if (!p || !this.presentLid(p) || this.mode !== "idle" || p.stage === "egg" || p.lightsOff) return false;
     const x = fx * W - this.presentX(p, null);
     const y = fy * H;
     return x >= -1 && x <= S.presentBox.w + 3 && y >= PRESENT_Y - 4;
@@ -275,9 +294,9 @@ export class Scene {
     return fx * W <= S.nestEgg.w + 2 && fy * H >= GROUND - S.nestEgg.h - 4;
   }
 
-  /** The new egg sits in the corner, except when the present and the cake need all the room. */
+  /** The new egg sits in the corner, except when a visitor, or the present and the cake, need all the room. */
   private showsEgg(p: PetView, r: ActiveReaction | null): boolean {
-    return p.eggOffered && !p.lightsOff && !(p.celebration && (p.giftAvailable || r?.kind === "gift"));
+    return p.eggOffered && !p.lightsOff && !this.guest && !(p.celebration && (this.presentLid(p) || r?.kind === "gift"));
   }
 
   private presentX(p: PetView, r: ActiveReaction | null): number {
@@ -319,6 +338,7 @@ export class Scene {
     // A frame can carry a time from just before the tap that started the reaction.
     const e = r ? Math.max(0, t - r.start) : 0;
 
+    if (p.stage === "egg" || p.asleep || p.lightsOff) this.guest = null;
     if (p.stage === "egg") return this.drawEgg(f, p, t, r?.kind === "egg");
     if (r?.kind === "hatch" && e < 1600) return this.drawEgg(f, p, t, true, true);
 
@@ -333,19 +353,48 @@ export class Scene {
   private leftEdge(p: PetView, r: ActiveReaction | null): number {
     if (p.lightsOff) return 1;
     let edge = this.presentX(p, r);
-    if (p.giftAvailable || r?.kind === "gift") edge += S.presentBox.w + 2;
-    if (p.celebration) edge += S.cake[0].w + 1;
+    if (this.presentLid(p) || r?.kind === "gift") edge += S.presentBox.w + 2;
+    if (p.celebration && !this.guest) edge += S.cake[0].w + 1;
     return edge;
   }
 
   private bounds(p: PetView, w: number, r: ActiveReaction | null): [number, number] {
     const right = p.poops > 0 && !p.lightsOff ? 35 : 47;
     const min = this.leftEdge(p, r);
+    if (this.guest) return [min, min + this.spare(w, this.guest)];
     return [min, Math.max(min, right - w)];
+  }
+
+  /** How far a pet of this width and its visitor can each wander without bumping into each other. */
+  private spare(w: number, guest: Critter): number {
+    return Math.max(0, Math.floor((W - 4 - w - bodySize(guest.body).w) / 2));
+  }
+
+  /** The visitor potters about on the right, and makes room while a reaction plays. */
+  private drawGuest(f: Frame, p: PetView, c: Critter, t: number, w: number, reacting: boolean) {
+    const still = reducedMotion();
+    const right = W - 1 - bodySize(c.body).w;
+    if (!p.visitor) c.min = c.max = W + 2;
+    else if (reacting) c.min = c.max = W - PEEK;
+    else [c.min, c.max] = [right - this.spare(w, c), right];
+
+    const goal = Math.min(c.max, Math.max(c.min, c.x));
+    if (still) c.x = goal;
+    else if (goal === c.x) live(c, t, false);
+    else {
+      Object.assign(c, { doing: "walk", until: 0, dir: goal < c.x ? -1 : 1 });
+      if (t - c.lastStep > 90) {
+        c.lastStep = t;
+        c.x += c.dir;
+      }
+    }
+    if (!p.visitor && c.x >= c.min) this.guest = null;
+    else drawCritter(f, c, t, c.x, GROUND, { hat: hatFor(p), still });
   }
 
   private drawAwake(f: Frame, p: PetView, body: S.Body, t: number, r: ActiveReaction | null, e: number) {
     const { w, h } = bodySize(body);
+    if (this.guest) this.drawGuest(f, p, this.guest, t, w, r !== null);
     const [min, max] = this.bounds(p, w, r);
     const hat = hatFor(p);
     const delightedAfterEating = r?.kind === "delighted" && (r.action === "meal" || r.action === "snack");
@@ -362,6 +411,8 @@ export class Scene {
       for (let i = 0; i < Math.min(4, count); i++) {
         const [px, py] = POOPS[i];
         if (px + 5 >= sweep) continue;
+        // Kept apart from a visitor behind it.
+        if (this.guest) f.rect(px, py - 1, S.poop.w, S.poop.h + 1, 0);
         blit(f, S.poop, px, py);
         blit(f, S.stink[Math.floor(t / 500 + i) % 2], px + 1, py - 4);
       }
@@ -376,20 +427,25 @@ export class Scene {
     if (!p.lightsOff) {
       const px = this.presentX(p, r);
       let lx = px;
-      if (p.giftAvailable && r?.kind !== "gift") {
+      const lid = this.presentLid(p);
+      if (lid && r?.kind !== "gift") {
         const wiggle = t % 3000 < 400 ? (Math.floor(t / 100) % 2 ? 1 : 0) : 0;
-        blit(f, S.presentLid, px + wiggle, PRESENT_Y);
-        blit(f, S.presentBox, px, PRESENT_Y + S.presentLid.h);
+        blit(f, lid, px + wiggle, BOX_Y - lid.h);
+        blit(f, S.presentBox, px, BOX_Y);
         if (Math.floor(t / 700) % 3 === 0) blit(f, S.sparkleSmall, px + 6, PRESENT_Y - 4);
       }
       if (r?.kind === "gift") this.drawUnwrap(f, t, r, e, px);
-      if (p.giftAvailable || r?.kind === "gift") lx += S.presentBox.w + 2;
-      if (p.celebration) blit(f, S.cake[Math.floor(t / 250) % 2], lx, GROUND - S.cake[0].h);
+      if (lid || r?.kind === "gift") lx += S.presentBox.w + 2;
+      if (p.celebration && !this.guest) blit(f, S.cake[Math.floor(t / 250) % 2], lx, GROUND - S.cake[0].h);
     }
 
     // Wandering, paused while a reaction plays.
     this.x = Math.min(Math.max(this.x, min), max);
-    if (!r) this.wander(t, body.step * (p.groggy ? 2.2 : p.mood === "sad" ? 1.8 : 1), min, max);
+    const habit = !r && !p.lightsOff && !p.groggy && p.mood !== "sad" && t % HABIT_EVERY_MS < HABIT_MS ? p.habit : null;
+    if (habit === "zoomy" && !reducedMotion()) {
+      this.pauseUntil = 0;
+      this.wander(t, 0, min, max);
+    } else if (!r) this.wander(t, body.step * (p.groggy ? 2.2 : p.mood === "sad" ? 1.8 : 1), min, max);
     else this.moving = false;
 
     let expr: Expr = p.mood === "sad" ? "sad" : "normal";
@@ -498,6 +554,9 @@ export class Scene {
       }
     }
 
+    if (habit === "chonky") expr = Math.floor(t / 160) % 2 ? "eatOpen" : "eat";
+    if (habit === "fluffy") expr = "blink";
+
     // Gentle in-character hints: a tired Hammi's eyes droop now and then.
     const needs = needsOf(p);
     if (!r && needs.tired && expr !== "happy" && expr !== "blink" && t % 5200 < 1800) expr = "drowsy";
@@ -519,6 +578,11 @@ export class Scene {
     }
 
     drawHammi(f, body, this.x, top + dy, { frame, expr, look, flip, hat });
+    if (habit === "fluffy") {
+      const px = body.face.eyeL - 1;
+      blit(f, S.paw, this.x + (flip ? w - px - S.paw.w : px), top + dy + body.face.eyeY + (Math.floor(t / 200) % 2));
+    }
+    if (habit === "snuggly") blit(f, S.heart, this.x + w - 2, Math.max(0, top - 2 - Math.floor((t % HABIT_EVERY_MS) / 250)));
 
     if (!r && !p.lightsOff) {
       // A hungry tummy rumbles beside the belly every few seconds.
@@ -564,24 +628,25 @@ export class Scene {
   }
 
   private drawUnwrap(f: Frame, t: number, r: ActiveReaction, e: number, px: number) {
-    const boxY = PRESENT_Y + S.presentLid.h;
+    const lid = r.lid ?? S.presentLid;
+    const lidY = BOX_Y - lid.h;
     if (e < LID_POP_MS) {
       const shake = Math.floor(t / 70) % 2 ? 1 : -1;
-      blit(f, S.presentLid, px + shake, PRESENT_Y);
-      blit(f, S.presentBox, px + shake, boxY);
+      blit(f, lid, px + shake, lidY);
+      blit(f, S.presentBox, px + shake, BOX_Y);
       return;
     }
-    blit(f, S.presentBox, px, boxY);
+    blit(f, S.presentBox, px, BOX_Y);
     if (e < OPEN_MS) {
       const lift = Math.floor((e - LID_POP_MS) / 40);
-      blit(f, S.presentLid, px - Math.floor(lift / 3), PRESENT_Y - lift);
-      blit(f, S.sparkleBig, px + 1, PRESENT_Y - 2);
+      blit(f, lid, px - Math.floor(lift / 3), lidY - lift);
+      blit(f, S.sparkleBig, px + 1, lidY - 2);
       return;
     }
     if (!r.item) return;
     const item = TREASURE_BITMAPS[r.item];
     const rise = Math.min(6, Math.floor((e - OPEN_MS) / 60));
-    const iy = boxY - item.h - rise + 3 + (Math.floor(t / 500) % 2);
+    const iy = BOX_Y - item.h - rise + 3 + (Math.floor(t / 500) % 2);
     blit(f, item, px - 1, Math.max(0, iy));
     sparkles(f, t, px + 4, Math.max(0, iy), 4);
     if (r.item === "crown") sparkles(f, t + 100, px + 10, Math.max(0, iy) + 4, 2);

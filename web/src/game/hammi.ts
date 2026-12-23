@@ -23,7 +23,7 @@ export const GROUND = 31; // sprites stand with their last row on y = 30
 export const HOP = [0, -1, -2, -3, -3, -2, -1, 0];
 
 export function bodyFor(p: PetView): S.Body {
-  return p.stage === "adult" ? S.adultBody(p) : S.coat(p.stage === "kid" ? "kid" : "baby", p.fur);
+  return p.stage === "adult" ? S.adultBody(p) : S.coat(p.stage === "kid" ? "kid" : "baby", p.fur, p.patch);
 }
 
 /** Celebration hat first, then seasonal hats from the device's local date. */

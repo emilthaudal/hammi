@@ -17,6 +17,10 @@ export type PetView = {
   secretForm: SecretForm | null;
   /** Null in an egg, and for a pet from before there were colours, which looks like honey. */
   fur: Fur | null;
+  /** From someone in the Meadow, once it shows: a patch in this colour over one ear. */
+  patch: Fur | null;
+  /** From someone in the Meadow, once it shows: the habit that goes with this form. */
+  habit: Form | null;
   hatchesAt: string | null;
   ageDays: number;
   fullness: number;
@@ -36,10 +40,14 @@ export type PetView = {
   favouriteFood: FoodId | null;
   /** A new egg is waiting, whenever the household wants it. */
   eggOffered: boolean;
+  /** Who is here from the Meadow right now. */
+  visitor: PetCard | null;
+  /** The name of a visitor whose present nobody has opened yet. */
+  presentFrom: string | null;
 };
 
 /** A pet that has hatched, now or before. */
-export type PetCard = Pick<PetView, "id" | "name" | "form" | "secretForm" | "fur" | "favouriteFood"> & {
+export type PetCard = Pick<PetView, "id" | "name" | "form" | "secretForm" | "fur" | "patch" | "favouriteFood"> & {
   hatchedAt: string;
   /** When it moved to the Meadow; null for the pet at home. */
   movedAt: string | null;
@@ -71,9 +79,19 @@ export type TreasureId =
   | "marble"
   | "bell"
   | "heartstone"
-  | "crown";
+  | "crown"
+  | "mushroom"
+  | "teacup"
+  | "pinwheel"
+  | "lantern"
+  | "daisychain"
+  | "pinecone"
+  | "nest"
+  | "dandelion";
 
 export type FoundTreasure = { item: TreasureId; count: number; firstFoundBy: string; firstFoundAt: string };
+/** A treasure in the Meadow; `x` and `y` are thousandths of the way from left to right and from the horizon to the front. */
+export type Decoration = { item: TreasureId; x: number; y: number };
 export type GiftResult = { item: TreasureId; isNew: boolean; state: PetView };
 
 export type Reaction =

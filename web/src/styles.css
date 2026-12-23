@@ -715,7 +715,7 @@ h2 {
   margin: 12px 0 0;
   padding: 0;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(max(68px, 20%), 1fr));
   gap: 8px;
 }
 
@@ -731,6 +731,7 @@ h2 {
   font-size: 0.7rem;
   line-height: 1.2;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .treasure svg {
@@ -741,7 +742,6 @@ h2 {
 
 .treasure strong {
   font-size: 0.75rem;
-  overflow-wrap: anywhere;
 }
 
 .treasure .count {
@@ -1041,6 +1041,7 @@ button.tile[aria-expanded="true"] {
 
 /* Clips the spare column of the canvas without becoming the box it sticks to. */
 .meadow-world {
+  position: relative;
   overflow: clip;
 }
 
@@ -1085,6 +1086,108 @@ button.tile[aria-expanded="true"] {
 .meadow-card h3 {
   margin: 0 0 4px;
   font-size: 0.95rem;
+}
+
+.decorate {
+  display: block;
+  min-height: 44px;
+  margin: 16px auto 0;
+}
+
+/* The treasure itself is drawn on the canvas below. */
+.decoration {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  border: 2px dashed transparent;
+  border-radius: 12px;
+  background: none;
+  touch-action: none;
+  cursor: grab;
+}
+
+.decoration.held {
+  border-color: var(--accent);
+}
+
+.decoration:active {
+  cursor: grabbing;
+}
+
+/* The scene and the buttons stay in view while the treasures scroll by below. */
+.meadow:has(.tray) .meadow-lcd {
+  position: sticky;
+  top: 3px;
+  z-index: 1;
+}
+
+.tray {
+  outline: none;
+  max-width: 560px;
+  margin: 4px auto 0;
+}
+
+.tray header {
+  position: sticky;
+  top: 303px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  background: var(--page);
+}
+
+.tray header p {
+  flex: 1;
+  margin: 0;
+  font-size: 0.95rem;
+  line-height: 1.3;
+}
+
+.tray .chip {
+  min-height: 44px;
+  white-space: nowrap;
+}
+
+.tray ul {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(52px, 1fr));
+  gap: 8px;
+}
+
+.tray li button {
+  display: block;
+  width: 100%;
+  padding: 7px;
+  border: 2px solid transparent;
+  border-radius: 12px;
+  background: var(--field);
+  transition: transform 0.12s ease-out;
+}
+
+.tray li button:active {
+  transform: scale(0.97);
+}
+
+.tray li button[aria-pressed="true"] {
+  border-color: var(--field-edge);
+  background: var(--field-edge);
+}
+
+.tray li button.held {
+  border-color: var(--accent);
+}
+
+.tray svg {
+  display: block;
+  height: 34px;
+  margin: 0 auto;
 }
 
 .residents {
