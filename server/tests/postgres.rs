@@ -819,7 +819,10 @@ async fn active_pet(pg: &PgPool, household: i64) -> (i64, Value, Value) {
 async fn the_live_pet_is_offered_an_egg_quietly_and_moves_with_everything() {
     let (url, pg) = database().await;
     Server::start(&url, &[]).await.stop().await;
-    let household = add_household(&pg, "a", &live_pet()).await;
+    // With a wish already there, which is too old for a push, no new one can come up and send one.
+    let mut pet = live_pet();
+    pet["wish"] = json!({ "kind": "snack", "until": Utc::now() + chrono::Duration::minutes(30) });
+    let household = add_household(&pg, "a", &pet).await;
     let today = Utc::now().with_timezone(&noon_tz().parse::<chrono_tz::Tz>().unwrap()).format("%m-%d").to_string();
     let (month, day) = today.split_once('-').unwrap();
     let special = json!([{ "month": month.parse::<u32>().unwrap(), "day": day.parse::<u32>().unwrap(), "text": "Hooray!" }]);
