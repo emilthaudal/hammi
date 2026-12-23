@@ -2,6 +2,7 @@ mod admin;
 mod api;
 mod codes;
 mod db;
+mod friends;
 mod game;
 mod gifts;
 mod notify;

@@ -1,4 +1,4 @@
-import type { PetView } from "../types";
+import type { PetView, Stage } from "../types";
 import { blit, put, type Bitmap, type Frame } from "./frame";
 import * as S from "./sprites";
 
@@ -22,8 +22,9 @@ export const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: r
 export const GROUND = 31; // sprites stand with their last row on y = 30
 export const HOP = [0, -1, -2, -3, -3, -2, -1, 0];
 
-export function bodyFor(p: PetView): S.Body {
-  return p.stage === "adult" ? S.adultBody(p) : S.coat(p.stage === "kid" ? "kid" : "baby", p.fur, p.patch);
+/** Someone from the Meadow has no `stage`: they are all grown up. */
+export function bodyFor(p: Pick<PetView, "form" | "secretForm" | "fur" | "patch"> & { stage?: Stage }): S.Body {
+  return !p.stage || p.stage === "adult" ? S.adultBody(p) : S.coat(p.stage === "kid" ? "kid" : "baby", p.fur, p.patch);
 }
 
 /** Celebration hat first, then seasonal hats from the device's local date. */
@@ -127,8 +128,14 @@ export function drawHammi(f: Frame, body: S.Body, x: number, top: number, pose: 
     const cx = pose.flip ? b.w - 1 - body.face.cx : body.face.cx;
     // Hats are drawn facing right; mirror them with the body.
     const hx = pose.flip ? x + cx - (hat.bmp.w - 1 - hat.x) : x + cx - hat.x;
-    blit(f, hat.bmp, hx, top + 3 - hat.bmp.h - (hat.lift ?? 0), pose.flip ?? false);
+    blit(f, hat.bmp, hx, hatTop(body, top, pose.hat ?? null), pose.flip ?? false);
   }
+}
+
+/** The top row of a body at `top`, with the hat it wears. */
+export function hatTop(body: S.Body, top: number, kind: S.HatKind | null): number {
+  const hat = kind ? S.HATS[kind] : body.cap;
+  return hat ? top + 3 - hat.bmp.h - (hat.lift ?? 0) : top;
 }
 
 export function bodySize(body: S.Body): { w: number; h: number } {

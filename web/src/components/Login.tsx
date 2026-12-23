@@ -7,12 +7,14 @@ import { Welcome } from "./Welcome";
 type Props = {
   /** The code from an invite link. */
   invite: string | null;
+  /** They opened a friend link, which needs a hamster first. */
+  befriending: boolean;
   onLogin: (s: Session) => void;
   /** Set when already logged in to another household. */
   onCancel?: () => void;
 };
 
-export function Login({ invite, onLogin, onCancel }: Props) {
+export function Login({ invite, befriending, onLogin, onCancel }: Props) {
   const [code, setCode] = useState(invite ?? "");
   const [home, setHome] = useState<Invited | null>(null);
   const [adding, setAdding] = useState(false);
@@ -87,7 +89,14 @@ export function Login({ invite, onLogin, onCancel }: Props) {
   };
 
   return (
-    <Welcome stage="baby" text="A little hamster to look after together.">
+    <Welcome
+      stage="baby"
+      text={
+        befriending
+          ? "Someone would like to be friends! For that you need a hamster first. Log in to your household, or ask them for an egg of your own."
+          : "A little hamster to look after together."
+      }
+    >
       {!home ? (
         <form className="card" onSubmit={submitCode}>
           <div className="field">

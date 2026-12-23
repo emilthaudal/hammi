@@ -1,5 +1,5 @@
 import { TREASURES } from "./game/treasures";
-import type { ActionType, Decoration, FoodId, FoundTreasure, GameId, GiftResult, Household, Invited, MeadowPet, PetCard, PetEvent, PetView, Reaction, TreasureId } from "./types";
+import type { ActionType, Decoration, FoodId, FoundTreasure, FriendLink, Friends, GameId, GiftResult, Household, Invited, MeadowPet, PetCard, PetEvent, PetView, Reaction, TreasureId } from "./types";
 
 export class UnauthorizedError extends Error {
   constructor() {
@@ -30,6 +30,11 @@ export function startError(e: unknown): string {
 export function codeError(e: unknown): string {
   if (e instanceof UnauthorizedError) return "That code doesn't match a household. Check it and try again.";
   return refusal(e) ?? "Couldn't reach Hammi. Try again.";
+}
+
+/** What to say when something about friends didn't work. */
+export function friendError(e: unknown): string {
+  return e instanceof ApiError && e.status < 500 ? e.message : "Couldn't reach Hammi. Try again.";
 }
 
 declare global {
@@ -94,7 +99,10 @@ export const api = {
   /** Throws ApiError with status 409 when today's gift was already claimed, or `pet` has moved to the Meadow. */
   gift: (token: string, pet: number) => request<GiftResult>("/api/gift", { method: "POST", token, body: { pet, known: TREASURES.length } }),
 
-  /** Opens what a visitor from the Meadow left. Throws ApiError with status 409 when someone else already did. */
+  /** Lets `pet` hug its visitor. Throws ApiError with status 409 when the visitor has just left. */
+  hug: (token: string, pet: number) => request<PetView>("/api/hug", { method: "POST", token, body: { pet } }),
+
+  /** Opens what a visitor left. Throws ApiError with status 409 when someone else already did. */
   openPresent: (token: string) => request<GiftResult>("/api/present", { method: "POST", token }),
 
   treasures: (token: string) => request<{ items: FoundTreasure[] }>("/api/treasures", { token }),
@@ -124,6 +132,21 @@ export const api = {
 
   renameHousehold: (token: string, name: string) =>
     request<Household>("/api/household", { method: "POST", token, body: { name } }),
+
+  friends: (token: string) => request<Friends>("/api/friends", { token }),
+
+  /** Whose friend link this is. Throws ApiError with status 404 when it doesn't work. */
+  checkFriend: (token: string, key: string) => request<FriendLink>("/api/friends/check", { method: "POST", token, body: { key } }),
+
+  befriend: (token: string, key: string) => request<Friends>("/api/friends", { method: "POST", token, body: { key } }),
+
+  /** Whether to ask the household that gave them the egg. */
+  askFriend: (token: string, yes: boolean) => request<Friends>("/api/friends/ask", { method: "POST", token, body: { yes } }),
+
+  answerFriend: (token: string, id: string, yes: boolean) =>
+    request<Friends>("/api/friends/answer", { method: "POST", token, body: { id, yes } }),
+
+  endFriendship: (token: string, id: string) => request<Friends>("/api/friends/end", { method: "POST", token, body: { id } }),
 
   pushKey: () => request<{ publicKey: string }>("/api/push/key"),
 

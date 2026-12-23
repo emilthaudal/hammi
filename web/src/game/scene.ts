@@ -7,7 +7,7 @@ import { GAMES, type MiniGame } from "./games/common";
 import { LeftRight } from "./games/leftright";
 import { SeedCatch } from "./games/catch";
 import { WheelRun } from "./games/jump";
-import { bodyFor, bodySize, drawHammi, floatHearts, GROUND, hatFor, HOP, reducedMotion, sparkles, type Expr } from "./hammi";
+import { bodyFor, bodySize, drawHammi, floatHearts, GROUND, hatFor, hatTop, HOP, reducedMotion, sparkles, type Expr } from "./hammi";
 import * as S from "./sprites";
 import { TREASURE_BITMAPS } from "./treasures";
 import { needsOf, type Needs } from "../needs";
@@ -15,7 +15,7 @@ import { needsOf, type Needs } from "../needs";
 export { bodyFor } from "./hammi";
 
 export type Mode = "idle" | "stats" | "picker" | "game";
-export type SceneReaction = Reaction | "grow" | "hatch" | "gift";
+export type SceneReaction = Reaction | "grow" | "hatch" | "gift" | "hug";
 export type Button = "A" | "B" | "C";
 
 type ActiveReaction = {
@@ -31,6 +31,8 @@ type ActiveReaction = {
   isNew?: boolean;
   /** The lid of the present that is being opened. */
   lid?: Bitmap;
+  /** Where the two stood before a hug. */
+  from?: [number, number];
 };
 
 const DURATION: Record<SceneReaction, number> = {
@@ -50,6 +52,7 @@ const DURATION: Record<SceneReaction, number> = {
   delighted: 2800,
   favourite: 2600,
   gift: 4200,
+  hug: 4000,
 };
 
 /** How long a game's explanation stays up if nobody presses anything. */
@@ -63,6 +66,9 @@ const EAT_MS = 1950;
 const SWEEP_MS = 1300;
 const LID_POP_MS = 900;
 const OPEN_MS = 1300;
+
+/** Walking up to each other, and back again at the end. */
+const HUG_WALK_MS = 800;
 
 const POOPS: [number, number][] = [
   [42, 26],
@@ -101,7 +107,7 @@ export class Scene {
   private reaction: ActiveReaction | null = null;
   /** The pet that is walking off to the Meadow; `start` is set by the first frame that shows it. */
   private leaving: { pet: PetView; start: number | null } | null = null;
-  /** Who is visiting from the Meadow, until it has walked out of view again. */
+  /** Who is visiting, until it has walked out of view again. */
   private guest: Critter | null = null;
   private game: MiniGame | null = null;
   private gameStart = 0;
@@ -130,7 +136,9 @@ export class Scene {
   setPet(p: PetView) {
     const prev = this.pet;
     this.pet = p;
-    if (p.visitor && p.visitor.id !== this.guest?.id) this.guest = { ...critter(p.visitor.id, S.adultBody(p.visitor), -1), x: W };
+    // A friend's pet has no id to tell it by, but the same looks give the same body.
+    const body = p.visitor && bodyFor(p.visitor);
+    if (body && body !== this.guest?.body) this.guest = { ...critter(p.visitor!.id, body, -1), x: W };
     if (prev && p.id > prev.id) {
       this.leaving = { pet: prev, start: null };
       this.reaction = null;
@@ -155,6 +163,8 @@ export class Scene {
   }
 
   react(kind: SceneReaction, action?: ActionType, poops = this.pet?.poops ?? 0) {
+    // One hug at a time, however often it is tapped.
+    if (kind === "hug" && this.reaction?.kind === "hug") return;
     let dur = DURATION[kind];
     if (kind === "delighted" && (action === "meal" || action === "snack")) dur += EAT_MS;
     if (kind === "favourite") dur += EAT_MS;
@@ -347,6 +357,7 @@ export class Scene {
 
     const body = bodyFor(p);
     if (p.asleep) return this.drawSleeping(f, p, body, t, r);
+    if (r?.kind === "hug" && this.guest) return this.drawHug(f, p, body, this.guest, t, r, e);
     this.drawAwake(f, p, body, t, r, e);
   }
 
@@ -390,6 +401,47 @@ export class Scene {
     }
     if (!p.visitor && c.x >= c.min) this.guest = null;
     else drawCritter(f, c, t, c.x, GROUND, { hat: hatFor(p), still });
+  }
+
+  /** The two walk up to each other, and then it's all arms and hearts. */
+  private drawHug(f: Frame, p: PetView, body: S.Body, c: Critter, t: number, r: ActiveReaction, e: number) {
+    const still = reducedMotion();
+    const [a, b] = [bodySize(body), bodySize(c.body)];
+    const from = (r.from ??= [this.x, c.x]);
+    const near = still ? 1 : Math.max(0, Math.min(1, e / HUG_WALK_MS, (r.dur - e) / HUG_WALK_MS));
+    const hugging = near === 1;
+    // A squeeze now and then.
+    const overlap = hugging && !still && Math.floor(e / 350) % 3 === 0 ? 3 : 2;
+    const left = Math.floor((W - (a.w + b.w - 2)) / 2);
+    const to = [left, left + a.w - overlap];
+    this.x = Math.round(from[0] + (to[0] - from[0]) * near);
+    c.x = Math.round(from[1] + (to[1] - from[1]) * near);
+    this.dir = 1;
+    c.dir = -1;
+
+    const pose = { frame: still || hugging ? 0 : Math.floor(t / 180) % 2, expr: hugging ? "love" : "happy", look: 1, hat: hatFor(p) } as const;
+    drawHammi(f, c.body, c.x, GROUND - b.h, { ...pose, flip: true });
+    drawHammi(f, body, this.x, GROUND - a.h, pose);
+    if (!hugging) return;
+    this.drawArm(f, c.body, c.x, true);
+    this.drawArm(f, body, this.x + a.w, false);
+    // One big heart beating above them, over any hats, and small ones rising at their sides.
+    const since = still ? 700 : e - HUG_WALK_MS;
+    const big = S.WISH_ICONS.pet;
+    const highest = Math.min(hatTop(body, GROUND - a.h, pose.hat), hatTop(c.body, GROUND - b.h, pose.hat));
+    blit(f, big, c.x - 3, Math.max(0, highest - big.h - (Math.floor(since / 350) % 2)));
+    [this.x - 4, c.x + b.w - 1].forEach((x, side) => {
+      const age = (since + side * 700) % 1600;
+      blit(f, S.heart, x + (Math.floor(age / 300) % 2), GROUND - 19 - Math.floor(age / 130));
+    });
+  }
+
+  /** An arm around the other one, from this edge of the body. */
+  private drawArm(f: Frame, body: S.Body, edge: number, flip: boolean) {
+    const { cx, eyeY } = body.face;
+    const fur = body.frames[0].data[(eyeY - 2) * body.frames[0].w + cx];
+    const arm = { ...S.arm, data: S.arm.data.map((v) => (v === 0 ? fur : v)) };
+    blit(f, arm, edge - 3, GROUND - 6, flip);
   }
 
   private drawAwake(f: Frame, p: PetView, body: S.Body, t: number, r: ActiveReaction | null, e: number) {

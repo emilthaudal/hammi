@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import { api, UnauthorizedError } from "../api";
 import { disablePush, enablePush, isIos, pushStatus, type PushStatus } from "../push";
 import type { Session } from "../storage";
-import type { Household, PetView } from "../types";
+import type { Friends, Household, PetView } from "../types";
+import { FriendsField } from "./Friends";
 import { HowToPlay } from "./HowToPlay";
 import { Invite } from "./Invite";
 import { NameField } from "./NameField";
@@ -11,12 +12,14 @@ import { Sheet } from "./Sheet";
 type Props = {
   session: Session;
   pet: PetView | null;
+  friends: Friends | null;
+  onFriends: (friends: Friends) => void;
   onRenamed: (pet: PetView) => void;
   onLogout: () => void;
   onClose: () => void;
 };
 
-export function Settings({ session, pet, onRenamed, onLogout, onClose }: Props) {
+export function Settings({ session, pet, friends, onFriends, onRenamed, onLogout, onClose }: Props) {
   const petName = pet?.name ?? "Hammi";
   const [household, setHousehold] = useState<Household | null>(null);
   const [householdError, setHouseholdError] = useState(false);
@@ -85,6 +88,10 @@ export function Settings({ session, pet, onRenamed, onLogout, onClose }: Props) 
           </>
         )}
         {householdError && <p className="muted small">Couldn't load your household. Open Settings again to retry.</p>}
+
+        {friends && (
+          <FriendsField session={session} petName={petName} friends={friends} onChange={onFriends} onLogout={onLogout} />
+        )}
 
         {push !== "unconfigured" && (
           <div className="field">

@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
 use crate::codes::Address;
-use crate::db::{self, Decoration, Event, Household, Member, PushSub, Start, Treasure, World};
+use crate::db::{self, Decoration, Event, Guest, Household, Member, PushSub, Start, Treasure, World};
+use crate::friends::{self, Friends};
 use crate::game::{Action, ActionKind, Food, Form, Fur, Game, Mood, Pet, SecretForm, Stage};
 use crate::{gifts, push, Shared};
 
@@ -30,6 +31,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/rename", post(rename))
         .route("/api/gift", post(gift))
         .route("/api/present", post(open_present))
+        .route("/api/hug", post(hug))
         .route("/api/treasures", get(treasures))
         .route("/api/egg", post(accept_egg))
         .route("/api/album", get(album))
@@ -37,6 +39,11 @@ pub fn router(state: Shared) -> Router {
         .route("/api/meadow/{id}", get(meadow_diary))
         .route("/api/meadow/{id}/cuddle", post(meadow_cuddle))
         .route("/api/decorate", post(decorate))
+        .route("/api/friends", get(get_friends).post(befriend))
+        .route("/api/friends/check", post(check_friend))
+        .route("/api/friends/ask", post(ask_friend))
+        .route("/api/friends/answer", post(answer_friend))
+        .route("/api/friends/end", post(end_friendship))
         .route("/api/push/key", get(push_key))
         .route("/api/push/subscribe", post(subscribe))
         .route("/api/push/unsubscribe", post(unsubscribe))
@@ -127,10 +134,22 @@ pub struct PetView {
     favourite_food: Option<Food>,
     /// A new egg is waiting, whenever the household wants it.
     egg_offered: bool,
-    /// Who is here from the Meadow right now.
-    visitor: Option<PetCard>,
+    /// Who is here right now.
+    visitor: Option<Visitor>,
     /// The name of a visitor whose present is still waiting for someone to open it.
     present_from: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Visitor {
+    FromMeadow(PetCard),
+    /// `id` is always 0. The pet's real one is nobody's business, and an older version of the app needs a number.
+    Friend {
+        id: i64,
+        #[serde(flatten)]
+        guest: Guest,
+    },
 }
 
 #[derive(Serialize)]
@@ -143,13 +162,10 @@ async fn view(w: &mut World, member_id: i64) -> ApiResult<PetView> {
     let gift_available = w.pet.stage != Stage::Egg && !w.gift_claimed(member_id).await?;
     let events = w.recent_events().await?;
     let visitor = match w.pet.visitor(w.now) {
-        Some(id) => pet_card(id, w.elder(id).await?, None),
-        None => None,
+        Some(id) => pet_card(id, w.elder(id).await?, None).map(Visitor::FromMeadow),
+        None => w.guest.clone().filter(|_| w.pet.friend_is_here(w.now)).map(|guest| Visitor::Friend { id: 0, guest }),
     };
-    let present_from = match w.pet.present_from(w.now) {
-        Some(id) => Some(w.elder(id).await?.name),
-        None => None,
-    };
+    let present_from = w.present_from().await?;
     let (p, now) = (&w.pet, w.now);
     Ok(PetView {
         id: w.pet_id,
@@ -192,7 +208,7 @@ fn clean_text<'a>(what: &str, raw: &'a str) -> ApiResult<&'a str> {
 }
 
 /// Characters that show nothing: spaces, Unicode's "default ignorable" ones and the empty Braille pattern.
-fn invisible(c: char) -> bool {
+pub fn invisible(c: char) -> bool {
     c.is_whitespace()
         || matches!(c,
             '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}'
@@ -456,22 +472,39 @@ async fn gift(State(s): State<Shared>, who: Member, req: Option<Json<GiftReq>>) 
     Ok(Json(GiftRes { item, is_new, state }))
 }
 
-/// Open the present that a visitor from the Meadow left for the household.
+/// Open the present that a visitor left for the household.
 async fn open_present(State(s): State<Shared>, who: Member) -> ApiResult<Json<GiftRes>> {
     let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
-    let Some(visitor) = w.pet.present_from(w.now) else {
+    let Some(visitor) = w.present_from().await? else {
         return Err(conflict("Someone already opened this one."));
     };
-    let visitor = w.elder(visitor).await?.name;
     let found: Vec<String> = db::treasures(&mut *w.tx, who.household_id).await?.into_iter().map(|t| t.item).collect();
     let item = gifts::from_visitor(&found, &mut || rand::random::<f64>());
     let is_new = w.add_treasure(who.id, item).await?;
-    w.pet.visit.as_mut().expect("just looked at").opened = true;
+    w.pet.open_present(w.now);
     let text = format!("{} opened {visitor}'s present: {}", who.name, gifts::pretty_name(item));
     w.add_event(w.now, &who.name, &text).await?;
     let state = view(&mut w, who.id).await?;
     w.commit().await?;
     Ok(Json(GiftRes { item, is_new, state }))
+}
+
+#[derive(Deserialize)]
+struct HugReq {
+    /// The pet that gives the hug.
+    pet: i64,
+}
+
+/// Let the pet hug its visitor.
+async fn hug(State(s): State<Shared>, who: Member, Json(req): Json<HugReq>) -> ApiResult<Json<PetView>> {
+    let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
+    check_pet(&w, Some(req.pet))?;
+    if !w.hug(&who.name).await? {
+        return Err(conflict("Your visitor just went home."));
+    }
+    let state = view(&mut w, who.id).await?;
+    w.commit().await?;
+    Ok(Json(state))
 }
 
 #[derive(Serialize)]
@@ -630,6 +663,98 @@ async fn rename(State(s): State<Shared>, who: Member, Json(req): Json<RenamePetR
     let state = view(&mut w, who.id).await?;
     w.commit().await?;
     Ok(Json(state))
+}
+
+async fn get_friends(State(s): State<Shared>, who: Member) -> ApiResult<Json<Friends>> {
+    Ok(Json(friends::friends(&s.pool, who.household_id).await?))
+}
+
+/// The friends after a change, or why there was no room for it.
+async fn friends_if(s: &Shared, who: &Member, room: bool) -> ApiResult<Json<Friends>> {
+    if !room {
+        return Err(conflict("There's no room for more friends right now."));
+    }
+    Ok(Json(friends::friends(&s.pool, who.household_id).await?))
+}
+
+fn dead_friend_link() -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, "This link doesn't work any more. Ask for a new one.".into())
+}
+
+/// Whose friend link it is. A wrong key counts as a wrong code, but isn't a 401, which would mean being logged out.
+async fn friend_by_key(s: &Shared, headers: &HeaderMap, key: &str) -> ApiResult<(i64, String)> {
+    let found = guarded(s, headers, friends::household_by_key(&s.pool, clean_text("link", key)?)).await;
+    found.map_err(|e| if e.0 == StatusCode::UNAUTHORIZED { dead_friend_link() } else { e })
+}
+
+#[derive(Deserialize)]
+struct FriendLinkReq {
+    key: String,
+}
+
+#[derive(Serialize)]
+struct FriendLink {
+    name: String,
+    /// "new", "friends" already, or the household's "own".
+    is: &'static str,
+}
+
+/// Whose friend link this is, before anyone says yes.
+async fn check_friend(State(s): State<Shared>, headers: HeaderMap, who: Member, Json(req): Json<FriendLinkReq>) -> ApiResult<Json<FriendLink>> {
+    let (id, name) = friend_by_key(&s, &headers, &req.key).await?;
+    let is = if id == who.household_id {
+        "own"
+    } else if friends::are_friends(&s.pool, id, who.household_id).await? {
+        "friends"
+    } else {
+        "new"
+    };
+    Ok(Json(FriendLink { name: friends::shown(&name), is }))
+}
+
+/// Say yes to a friend link. Sharing it was the other household's yes.
+async fn befriend(State(s): State<Shared>, headers: HeaderMap, who: Member, Json(req): Json<FriendLinkReq>) -> ApiResult<Json<Friends>> {
+    let (id, _) = friend_by_key(&s, &headers, &req.key).await?;
+    if id == who.household_id {
+        return Err(bad_request("That's your own link."));
+    }
+    let room = friends::accept_link(&s.pool, who.household_id, id, req.key.trim()).await?;
+    friends_if(&s, &who, room.ok_or_else(dead_friend_link)?).await
+}
+
+#[derive(Deserialize)]
+struct AskReq {
+    yes: bool,
+}
+
+/// Whether to ask the household that shared the start link to be friends. It can be answered once.
+async fn ask_friend(State(s): State<Shared>, who: Member, Json(req): Json<AskReq>) -> ApiResult<Json<Friends>> {
+    if !friends::answer_offer(&s.pool, who.household_id, req.yes).await? {
+        return Err(conflict("Too many others are asking them right now. Try again another day."));
+    }
+    get_friends(State(s), who).await
+}
+
+#[derive(Deserialize)]
+struct AnswerReq {
+    id: String,
+    yes: bool,
+}
+
+/// Answer someone who would like to be friends.
+async fn answer_friend(State(s): State<Shared>, who: Member, Json(req): Json<AnswerReq>) -> ApiResult<Json<Friends>> {
+    let room = friends::answer_request(&s.pool, who.household_id, clean_text("friend", &req.id)?, req.yes).await?;
+    friends_if(&s, &who, room).await
+}
+
+#[derive(Deserialize)]
+struct EndReq {
+    id: String,
+}
+
+async fn end_friendship(State(s): State<Shared>, who: Member, Json(req): Json<EndReq>) -> ApiResult<Json<Friends>> {
+    friends::end(&s.pool, who.household_id, clean_text("friend", &req.id)?).await?;
+    get_friends(State(s), who).await
 }
 
 #[derive(Serialize)]

@@ -61,6 +61,26 @@ export function saveWelcome(show: boolean) {
   }
 }
 
+const FRIEND_KEY = "hammi.friend";
+
+/** The key from a friend link that hasn't been answered yet. */
+export function loadFriendKey(): string | null {
+  try {
+    return localStorage.getItem(FRIEND_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function saveFriendKey(key: string | null) {
+  try {
+    if (key) localStorage.setItem(FRIEND_KEY, key);
+    else localStorage.removeItem(FRIEND_KEY);
+  } catch {
+    // Not kept, so it lasts until the tab closes.
+  }
+}
+
 export function clearSession() {
   saveWelcome(false);
   try {

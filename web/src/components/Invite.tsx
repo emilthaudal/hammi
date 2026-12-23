@@ -5,7 +5,7 @@ import type { Household } from "../types";
 type ShareProps = { className: string; children: ReactNode; text: string; hash: string; copied: string; failed: string };
 
 /** Opens the share sheet with a link to the app, or copies it where there is none. */
-function ShareLink({ className, children, text, hash, copied, failed }: ShareProps) {
+export function ShareLink({ className, children, text, hash, copied, failed }: ShareProps) {
   const [message, setMessage] = useState<string | null>(null);
 
   const share = async () => {

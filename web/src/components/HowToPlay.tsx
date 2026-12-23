@@ -67,8 +67,12 @@ export function HowToPlay({ petName }: { petName: string }) {
           it, and collect them all in the treasure box.
         </p>
         <p>
-          Once someone lives in the Meadow, they may <strong>drop by</strong> for an hour or two, about once a week, and leave a
-          present for all of you. It waits until one of you opens it.
+          Once someone lives in the Meadow, or you have friends, a pet may <strong>drop by</strong> for an hour or two, about once a
+          week, and leave a present for all of you. It waits until one of you opens it.
+        </p>
+        <p>
+          While someone is visiting, tap <strong>Hug</strong> below the screen and {petName} gives them a big one. It makes them both
+          happier.
         </p>
       </details>
 
@@ -111,6 +115,10 @@ export function HowToPlay({ petName }: { petName: string }) {
         <p>
           In Settings you can <strong>invite someone</strong> to look after {petName} with you, or give them{" "}
           <strong>a hamster of their own</strong>: a new egg in their own household.
+        </p>
+        <p>
+          Share a <strong>friend link</strong> from there with another household, and your pets visit each other now and then. All you
+          see of each other is the pet's name and looks, and what the household is called.
         </p>
       </details>
 

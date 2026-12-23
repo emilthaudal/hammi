@@ -487,7 +487,11 @@ export const stink = [bitmap(["#.", ".#", "#."]), bitmap([".#", "#.", ".#"])];
 export const zSmall = bitmap(["###", ".#.", "###"]);
 export const zBig = bitmap(["####", "..#.", ".#..", "####"]);
 
-export const heart = bitmap([".#.#.", "#####", ".###.", "..#.."]);
+export const HEART_ROWS = [".#.#.", "#####", ".###.", "..#.."];
+export const heart = bitmap(HEART_ROWS);
+
+/** An arm around someone, reaching to the right. The `o`s take the colour of its fur. */
+export const arm = bitmap(["#####.", "ooooo#", "ooooo#", "#####."]);
 
 export const heartFull = bitmap([
   ".##.##.",

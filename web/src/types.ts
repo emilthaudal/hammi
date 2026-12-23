@@ -16,6 +16,20 @@ export type Household = {
 /** What someone with the code may see before logging in. */
 export type Invited = Pick<Household, "name" | "code"> & { members: string[] };
 
+/** Another household. `id` is the friendship's. */
+export type Friend = { id: string; name: string };
+export type Friends = {
+  /** For the household's friend link. */
+  key: string;
+  friends: Friend[];
+  /** Households that would like to be friends. */
+  requests: Friend[];
+  /** Whether to ask if they want to be friends with whoever gave them the egg. */
+  ask: boolean;
+};
+/** Whose friend link it is. */
+export type FriendLink = { name: string; is: "new" | "friends" | "own" };
+
 export type PetView = {
   id: number;
   name: string;
@@ -47,11 +61,14 @@ export type PetView = {
   favouriteFood: FoodId | null;
   /** A new egg is waiting, whenever the household wants it. */
   eggOffered: boolean;
-  /** Who is here from the Meadow right now. */
-  visitor: PetCard | null;
+  /** Who is here right now. */
+  visitor: Visitor | null;
   /** The name of a visitor whose present nobody has opened yet. */
   presentFrom: string | null;
 };
+
+/** Someone from the Meadow, or a friend's pet: then `from` is what its household is called, `stage` is set and `id` is 0. */
+export type Visitor = Pick<PetView, "id" | "name" | "form" | "secretForm" | "fur" | "patch"> & { stage?: Stage; from?: string };
 
 /** A pet that has hatched, now or before. */
 export type PetCard = Pick<PetView, "id" | "name" | "form" | "secretForm" | "fur" | "patch" | "favouriteFood"> & {

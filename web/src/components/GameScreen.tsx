@@ -8,11 +8,12 @@ import { treasureName, withArticle } from "../game/treasures";
 import { loadWelcome, saveWelcome, sawFirst, setSawFirst, type Session } from "../storage";
 import { needsOf } from "../needs";
 import { timeAgo } from "../time";
-import type { ActionType, FoodId, GameId, PetView, TreasureId } from "../types";
-import { NEST_EGG_ROWS } from "../game/sprites";
+import type { ActionType, FoodId, Friends, GameId, PetView, TreasureId } from "../types";
+import { HEART_ROWS, NEST_EGG_ROWS } from "../game/sprites";
 import { Album } from "./Album";
 import { Device, ICONS, type ButtonId } from "./Device";
 import { EggSheet } from "./EggSheet";
+import { AskSheet } from "./Friends";
 import { GearIcon, PixelArt, PixelIcon } from "./Icons";
 import { LogPanel } from "./LogPanel";
 import { Meadow } from "./Meadow";
@@ -67,6 +68,8 @@ export function GameScreen({ session, onLogout }: Props) {
   /** Until Settings has been opened once. */
   const [welcome, setWelcome] = useState(loadWelcome);
   const [hint, setHint] = useState<GameId | null>(null);
+  const [friends, setFriends] = useState<Friends | null>(null);
+  const [asking, setAsking] = useState(false);
   const busy = useRef(false);
   const latestPet = useRef<PetView | null>(null);
   const meadowButton = useRef<HTMLButtonElement>(null);
@@ -129,6 +132,16 @@ export function GameScreen({ session, onLogout }: Props) {
     };
   }, [refresh]);
 
+  // On opening the app and Settings. Nothing about friends is in a hurry.
+  useEffect(() => {
+    const load = () => {
+      if (document.visibilityState === "visible") api.friends(session.token).then(setFriends, () => undefined);
+    };
+    load();
+    document.addEventListener("visibilitychange", load);
+    return () => document.removeEventListener("visibilitychange", load);
+  }, [session.token, showSettings]);
+
   useEffect(() => {
     if (!gift && !moved && !firstForm) return;
     const id = setTimeout(() => {
@@ -178,7 +191,26 @@ export function GameScreen({ session, onLogout }: Props) {
     [scene, session.token, fail, update, refresh],
   );
 
-  /** Today's own gift comes first, then the present that a visitor from the Meadow left. */
+  const hug = async () => {
+    if (busy.current || !pet || scene.mode === "game") return;
+    busy.current = true;
+    try {
+      const state = await api.hug(session.token, pet.id);
+      update(state);
+      scene.setMode("idle");
+      scene.react("hug");
+      setToast(null);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        await refresh();
+        setToast(e.message);
+      } else fail(e);
+    } finally {
+      busy.current = false;
+    }
+  };
+
+  /** Today's own gift comes first, then the present that a visitor left. */
   const openGift = useCallback(async () => {
     const pet = latestPet.current;
     if (busy.current || !pet) return;
@@ -309,6 +341,30 @@ export function GameScreen({ session, onLogout }: Props) {
     return null;
   });
 
+  // One question about friends at a time, for as long as nobody has answered it.
+  const request = friends?.requests[0];
+  const question = request
+    ? {
+        line: (
+          <>
+            <bdi>{request.name}</bdi> would like to be friends
+          </>
+        ),
+        title: (
+          <>
+            Be friends with <bdi>{request.name}</bdi>?
+          </>
+        ),
+        answer: (yes: boolean) => api.answerFriend(session.token, request.id, yes),
+      }
+    : friends?.ask
+      ? {
+          line: "Be friends with whoever gave you the egg?",
+          title: "Ask whoever gave you the egg to be friends?",
+          answer: (yes: boolean) => api.askFriend(session.token, yes),
+        }
+      : null;
+
   if (inMeadow)
     return <Meadow token={session.token} petName={petName} away={pet?.visitor?.id} onClose={leaveMeadow} onUnauthorized={onLogout} />;
 
@@ -369,6 +425,25 @@ export function GameScreen({ session, onLogout }: Props) {
             </button>
           </p>
         )}
+        {pet?.visitor && (
+          <div className="visit">
+            <p className="caption">
+              <bdi>{pet.visitor.name}</bdi>
+              {pet.visitor.from ? (
+                <>
+                  {" "}
+                  from <bdi>{pet.visitor.from}</bdi> is visiting
+                </>
+              ) : (
+                " is visiting from the Meadow"
+              )}
+            </p>
+            <button type="button" className="chip hug" aria-label={`Hug ${pet.visitor.name}`} onClick={hug}>
+              <PixelArt rows={HEART_ROWS} />
+              Hug
+            </button>
+          </div>
+        )}
         {gift ? (
           <p className="gift-result">
             {gift.from} {gift.from === petName ? "found" : "brought"} you {withArticle(treasureName(gift.item))}!{gift.isNew && <span className="new">New!</span>}{" "}
@@ -386,7 +461,6 @@ export function GameScreen({ session, onLogout }: Props) {
             </button>
           )
         )}
-        {pet?.visitor && <p className="caption">{pet.visitor.name} is visiting from the Meadow</p>}
         <p className="caption">
           {toast ??
             (latest ? (
@@ -400,6 +474,11 @@ export function GameScreen({ session, onLogout }: Props) {
         {pet?.eggOffered && (
           <button type="button" className="egg-line" onClick={() => setShowEgg(true)}>
             <PixelArt rows={NEST_EGG_ROWS} />A new egg is here, whenever you like
+          </button>
+        )}
+        {question && (
+          <button type="button" className="egg-line" onClick={() => setAsking(true)}>
+            <span>{question.line}</span>
           </button>
         )}
       </div>
@@ -419,10 +498,24 @@ export function GameScreen({ session, onLogout }: Props) {
       {showEgg && pet?.eggOffered && (
         <EggSheet petName={petName} onAccept={(name) => acceptEgg(pet.id, name)} onClose={closeEgg} />
       )}
+      {asking && question && (
+        <AskSheet
+          title={question.title}
+          asksThem={!request}
+          onAnswer={async (yes) => {
+            setFriends(await question.answer(yes));
+            setAsking(false);
+          }}
+          onLogout={onLogout}
+          onClose={() => setAsking(false)}
+        />
+      )}
       {showSettings && (
         <Settings
           session={session}
           pet={pet}
+          friends={friends}
+          onFriends={setFriends}
           onRenamed={update}
           onLogout={onLogout}
           onClose={() => setShowSettings(false)}
