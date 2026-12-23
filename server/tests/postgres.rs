@@ -2073,6 +2073,80 @@ async fn a_friend_visits_once_after_a_long_downtime_with_two_servers() {
     assert_eq!(servers[0].get(&tokens[0], "state").await["presentFrom"], Value::Null);
 }
 
+/// What a friend gets to see of a visit may not say who started it, or when anyone in the other home was looking.
+#[tokio::test]
+async fn a_friend_cannot_tell_when_someone_was_looking() {
+    let (url, pg) = database().await;
+    let mut server = Server::start(&url, &[]).await;
+    let (homes, [emil, berta]) = two_homes(&server, &pg).await;
+    make_friends(&pg, homes[0], homes[1]).await;
+    let mut seen = vec![];
+    for looking in [true, false] {
+        if looking {
+            long_downtime(&pg, homes[0]).await;
+            server.get(&emil, "state").await;
+        } else {
+            server.stop().await;
+            sqlx::raw_sql("DELETE FROM friend_visits; DELETE FROM events").execute(&pg).await.unwrap();
+            long_downtime(&pg, homes[0]).await;
+            // Only the ticker.
+            server = Server::start(&url, &[]).await;
+            let visited = "SELECT EXISTS (SELECT 1 FROM friend_visits)";
+            while !sqlx::query_scalar::<_, bool>(visited).fetch_one(&pg).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        server.get(&berta, "state").await;
+        let events = server.get(&berta, "state").await["events"].clone();
+        let mut line = events.as_array().unwrap().iter().find(|e| e["text"].as_str().unwrap().contains("went to see")).unwrap().clone();
+        let at = time(line["at"].as_str().unwrap());
+        assert_eq!((at.second(), at.nanosecond()), (0, 0), "looking: {looking}, {at}");
+        line["at"] = Value::Null;
+        seen.push(line);
+    }
+    assert_eq!(seen[0], seen[1]);
+
+    // The news of a visit and of a hug both keep to when the visit was, not to when they were written down.
+    sqlx::raw_sql("DELETE FROM outings").execute(&pg).await.unwrap();
+    let_visit(&pg, homes).await;
+    let hammi = active_pet(&pg, homes[0]).await.0;
+    assert_eq!(server.post(&emil, "hug", json!({ "pet": hammi })).await.0, 200);
+    let sql = "SELECT o.at - v.until = interval '2 minutes' FROM outings o, friend_visits v";
+    assert!(sqlx::query_scalar::<_, bool>(sql).fetch_one(&pg).await.unwrap());
+}
+
+/// As an older server leaves it, which doesn't know that someone is visiting.
+#[tokio::test]
+async fn a_friend_goes_home_when_the_pet_is_an_egg_asleep_or_in_the_dark() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let (homes, [emil, _]) = two_homes(&server, &pg).await;
+    make_friends(&pg, homes[0], homes[1]).await;
+    let hammi = active_pet(&pg, homes[0]).await.0;
+    let ways = [
+        json!({ "stage": "egg", "egg_found_at": Utc::now() }),
+        json!({ "asleep": true, "napping": true, "energy": 40.0 }),
+        json!({ "lights_off": true }),
+    ];
+    for way in ways {
+        for look_first in [true, false] {
+            set_pet(&pg, homes[0], json!({ "stage": "adult", "asleep": false, "napping": false, "lights_off": false })).await;
+            let_visit(&pg, homes).await;
+            assert_eq!(server.get(&emil, "state").await["visitor"]["name"], "Pip");
+            set_pet(&pg, homes[0], way.clone()).await;
+            if look_first {
+                assert_eq!(server.get(&emil, "state").await["visitor"], Value::Null, "{way}");
+            }
+            assert_eq!(server.post(&emil, "hug", json!({ "pet": hammi })).await.0, 409, "{way}");
+        }
+    }
+    assert_eq!(diary(&pg, homes[0], "%hug%").await, []);
+    // What it left stays.
+    server.get(&emil, "state").await;
+    set_pet(&pg, homes[0], json!({ "lights_off": false })).await;
+    assert_eq!(server.get(&emil, "state").await["presentFrom"], "Pip");
+}
+
 #[tokio::test]
 async fn a_hug_makes_both_pets_happier_once() {
     let (url, pg) = database().await;

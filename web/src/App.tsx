@@ -32,13 +32,18 @@ export function App() {
   /** From a friend link. It waits here, and on the device, while someone logs in or starts a household first. */
   const [friendKey, setFriendKey] = useState(() => (opened?.kind === "friend" ? opened.secret : loadFriendKey()));
   useEffect(() => saveFriendKey(friendKey), [friendKey]);
+  /** It couldn't be checked, so it is left alone until the app opens again. */
+  const [friendLater, setFriendLater] = useState(false);
 
   // A link opened while the app is already open.
   useEffect(() => {
     const onHashChange = () => {
       const link = takeLink();
       if (!link) return;
-      if (link.kind === "friend") return setFriendKey(link.secret);
+      if (link.kind === "friend") {
+        setFriendLater(false);
+        return setFriendKey(link.secret);
+      }
       setLink(link);
       setSwitching(false);
     };
@@ -100,8 +105,15 @@ export function App() {
           onLogout={logout}
         />
       )}
-      {!link && friendKey && (
-        <FriendLinkSheet key={friendKey} session={session} friendKey={friendKey} onClose={dropFriendKey} onLogout={logout} />
+      {!link && friendKey && !friendLater && (
+        <FriendLinkSheet
+          key={friendKey}
+          session={session}
+          friendKey={friendKey}
+          onClose={dropFriendKey}
+          onLater={() => setFriendLater(true)}
+          onLogout={logout}
+        />
       )}
     </>
   );

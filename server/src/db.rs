@@ -84,6 +84,10 @@ fn repeat_count(existing: &str, text: &str) -> Option<u32> {
     existing.strip_prefix(text)?.strip_prefix(" (×")?.strip_suffix(')')?.parse().ok()
 }
 
+/// How long after the fact a friend hears of a visit or a hug. The ticker comes by every minute, so by then it is written
+/// down, whoever was looking in between. Any sooner, and the moment the news arrives tells when someone here had the app open.
+const NEWS_TRAVELS: Duration = Duration::minutes(2);
+
 /// A friend's pet on a visit, as it was when it came. This is all that its host may know about it.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -207,7 +211,7 @@ impl World {
                 Happening::NewEgg => format!("A new egg turned up beside {name} 🥚"),
                 Happening::TookAfter(line) => line.clone(),
                 Happening::Visited(id) => format!("{} came by from the Meadow to see {name} 🌼", self.elder(*id).await?.name),
-                Happening::FriendVisited(id) => match self.welcome(*id).await? {
+                Happening::FriendVisited(id, minute) => match self.welcome(*id, *minute).await? {
                     Some(line) => line,
                     None => continue,
                 },
@@ -221,7 +225,7 @@ impl World {
 
     /// Take a picture of the friend's pet that is coming by, and let its home know. Returns the line for our diary, or None
     /// when it can't come after all. Only reads the other pet: waiting for its lock while holding ours could go wrong.
-    async fn welcome(&mut self, id: i64) -> Result<Option<String>> {
+    async fn welcome(&mut self, id: i64, minute: DateTime<Utc>) -> Result<Option<String>> {
         let sql = "SELECT p.pet, h.name FROM friendships f
                    JOIN pets p ON p.household_id = f.low + f.high - $1 JOIN households h ON h.id = p.household_id
                    WHERE (f.low = $1 OR f.high = $1) AND f.waiting_for IS NULL AND p.id = $2 AND p.moved_to_meadow_at IS NULL";
@@ -243,13 +247,14 @@ impl World {
             patch: friend.patch(),
         };
         let line = format!("{} went to see {} at {} 🌼", guest.name, shown(&self.pet.name), shown(&self.home));
-        self.send_home(id, self.now, &line, false).await?;
+        self.send_home(id, minute, &line, false).await?;
         let line = format!("{} came by from {} to see {} 🌼", guest.name, guest.from, self.pet.name);
         self.guest = Some(guest);
         Ok(Some(line))
     }
 
-    /// Leave a line, and perhaps the fun of a hug, for a friend's pet. Its own household picks it up from `at` on.
+    /// Leave a line, and perhaps the fun of a hug, for a friend's pet. Its own household picks it up a little after `at`, which must
+    /// not depend on when someone here did something.
     async fn send_home(&mut self, pet_id: i64, at: DateTime<Utc>, text: &str, hugged: bool) -> Result<()> {
         sqlx::query(
             "INSERT INTO outings (household_id, pet_id, friend_id, at, text, hugged)
@@ -257,7 +262,7 @@ impl World {
         )
         .bind(pet_id)
         .bind(self.household_id)
-        .bind(at)
+        .bind(at + NEWS_TRAVELS)
         .bind(text)
         .bind(hugged)
         .execute(&mut *self.tx)
@@ -271,7 +276,7 @@ impl World {
         let sql = "WITH back AS (DELETE FROM outings WHERE household_id = $1 AND at <= $2 RETURNING *)
                    SELECT at, text, hugged FROM back WHERE pet_id = $3 AND EXISTS (SELECT 1 FROM friendships
                        WHERE low = least($1, friend_id) AND high = greatest($1, friend_id) AND waiting_for IS NULL)
-                   ORDER BY at";
+                   ORDER BY at, text";
         let back: Vec<(DateTime<Utc>, String, bool)> =
             sqlx::query_as(sql).bind(self.household_id).bind(self.now).bind(self.pet_id).fetch_all(&mut *self.tx).await?;
         let name = self.pet.name.clone();

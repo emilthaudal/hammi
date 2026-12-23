@@ -730,7 +730,7 @@ struct AskReq {
 /// Whether to ask the household that shared the start link to be friends. It can be answered once.
 async fn ask_friend(State(s): State<Shared>, who: Member, Json(req): Json<AskReq>) -> ApiResult<Json<Friends>> {
     if !friends::answer_offer(&s.pool, who.household_id, req.yes).await? {
-        return Err(conflict("Too many others are asking them right now. Try again another day."));
+        return Err(conflict("That didn't work today. Try again another day."));
     }
     get_friends(State(s), who).await
 }

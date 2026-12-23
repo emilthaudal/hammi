@@ -35,6 +35,11 @@ const VISIT_LASTS: Duration = Duration::hours(2);
 /// At least this long between two visits; with the chance below that makes about one a week.
 const VISIT_GAP: Duration = Duration::days(4);
 const VISIT_CHANCE_PER_MINUTE: f64 = 1.0 / 1500.0;
+/// The start of the clock minute that `t` is in.
+fn whole_minute(t: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp(t.timestamp().div_euclid(60) * 60, 0).unwrap_or(t)
+}
+
 /// Fun from the first hug of a visit, for both pets.
 const HUG_FUN: f64 = 10.0;
 
@@ -310,8 +315,8 @@ pub enum Happening {
     TookAfter(String),
     /// The pet with this id came by from the Meadow.
     Visited(i64),
-    /// The pet with this id came by from a friend's home.
-    FriendVisited(i64),
+    /// The pet with this id came by from a friend's home, in this clock minute.
+    FriendVisited(i64, DateTime<Utc>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -670,6 +675,10 @@ impl Pet {
             self.step(step_end, hours, ctx, &mut out);
             self.last_tick = step_end;
         }
+        // An older server doesn't know about friends, so it leaves their visit going on when Hammi falls asleep or moves out.
+        if self.stage == Stage::Egg || self.asleep || self.lights_off {
+            self.end_visit(now);
+        }
         out
     }
 
@@ -754,20 +763,23 @@ impl Pet {
             out.push(Happening::Wished(kind));
         }
 
+        // One roll in every clock minute, by the step that enters it. Every look at the pet is a step too, and a friend must not
+        // be able to tell from its pet's visits when someone here was looking.
+        let minute = whole_minute(at);
         // Early enough in the day, and with enough energy, to be over before Hammi sleeps.
-        let free = [&self.visit, &self.friend_visit].into_iter().flatten().all(|v| v.opened && at - v.until >= VISIT_GAP);
+        let free = [&self.visit, &self.friend_visit].into_iter().flatten().all(|v| v.opened && minute - v.until >= VISIT_GAP);
         let guests = ctx.meadow.len() + ctx.friends.len();
         let up = !self.asleep && !self.lights_off && self.groggy_since.is_none() && self.energy > 30.0;
-        if guests > 0 && free && up && (9..18).contains(&hour) && (ctx.roll)() < VISIT_CHANCE_PER_MINUTE {
+        if minute > self.last_tick && guests > 0 && free && up && (9..18).contains(&hour) && (ctx.roll)() < VISIT_CHANCE_PER_MINUTE {
             let i = ((ctx.roll)() * guests as f64) as usize;
-            let visit = |visitor| Some(Visit { visitor, until: at + VISIT_LASTS, opened: false, hugged: false });
+            let visit = |visitor| Some(Visit { visitor, until: minute + VISIT_LASTS, opened: false, hugged: false });
             if let Some(&elder) = ctx.meadow.get(i) {
                 self.visit = visit(elder);
                 out.push(Happening::Visited(elder));
             } else {
                 let friend = ctx.friends[i - ctx.meadow.len()];
                 self.friend_visit = visit(friend);
-                out.push(Happening::FriendVisited(friend));
+                out.push(Happening::FriendVisited(friend, minute));
             }
         }
 
@@ -1334,7 +1346,7 @@ mod tests {
                 let mut ctx = Ctx { tz: TZ, special_days: &[], meadow, friends, roll: &mut || rng.random() };
                 let events = p.tick(noon() + Duration::hours(hour), &mut ctx);
                 elders += events.iter().filter(|h| matches!(h, Happening::Visited(_))).count();
-                friendly += events.iter().filter(|h| matches!(h, Happening::FriendVisited(_))).count();
+                friendly += events.iter().filter(|h| matches!(h, Happening::FriendVisited(..))).count();
                 assert!(!(p.visitor(p.last_tick).is_some() && p.friend_is_here(p.last_tick)), "one at a time");
                 for visit in [&mut p.visit, &mut p.friend_visit].into_iter().flatten().filter(|v| v.until <= p.last_tick) {
                     visit.opened = true;
@@ -1344,6 +1356,37 @@ mod tests {
             let seen = elders + friendly;
             assert!((80..=120).contains(&seen), "{seen} visits in 100 weeks with {} friends", friends.len());
             assert_eq!((elders > 0, friendly > 0), (!meadow.is_empty(), !friends.is_empty()));
+        }
+    }
+
+    #[test]
+    fn looking_often_changes_nothing_about_visits() {
+        use rand::{rngs::StdRng, RngExt, SeedableRng};
+        let visits = |every: i64| {
+            let mut rng = StdRng::seed_from_u64(1);
+            let (mut p, mut seen) = (hatched(noon()), vec![]);
+            let (mut now, end) = (noon() + Duration::seconds(17), noon() + Duration::weeks(8));
+            while now < end {
+                // With a wish already there, only visits roll.
+                (p.wish, p.energy) = (Some(Wish { kind: ActionKind::Pet, until: end }), 90.0);
+                let mut ctx = Ctx { tz: TZ, special_days: &[], meadow: &[7], friends: &[20, 21], roll: &mut || rng.random() };
+                let events = p.tick(now, &mut ctx);
+                if events.iter().any(|h| matches!(h, Happening::Visited(_) | Happening::FriendVisited(..))) {
+                    let visit = [&p.visit, &p.friend_visit].into_iter().flatten().max_by_key(|v| v.until).unwrap();
+                    seen.push((visit.visitor, visit.until));
+                }
+                for visit in [&mut p.visit, &mut p.friend_visit].into_iter().flatten().filter(|v| v.until <= now) {
+                    visit.opened = true;
+                }
+                now += Duration::seconds(every);
+            }
+            seen
+        };
+        let ticker = visits(60);
+        assert!(ticker.len() >= 5 && ticker.iter().any(|(id, _)| *id >= 20), "{ticker:?}");
+        assert!(ticker.iter().all(|(_, until)| until.timestamp_subsec_nanos() == 0 && until.timestamp() % 60 == 0), "{ticker:?}");
+        for every in [2, 5] {
+            assert_eq!(visits(every), ticker, "looking every {every} seconds");
         }
     }
 

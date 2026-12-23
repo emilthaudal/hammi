@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { api, ApiError, refusal, UnauthorizedError } from "../api";
 import { GAMES } from "../game/games/common";
@@ -41,6 +41,7 @@ type Props = {
   onLogout: () => void;
 };
 type Panel = "log" | "treasures" | "album" | null;
+type Question = { line: ReactNode; title: ReactNode; asksThem?: boolean; answer: (yes: boolean) => Promise<Friends> };
 
 function disabledFor(pet: PetView | null): boolean[] {
   return ICONS.map(({ id }) => {
@@ -64,12 +65,13 @@ export function GameScreen({ session, onLogout }: Props) {
   /** Set for a while when the pet is the household's first of its form. */
   const [firstForm, setFirstForm] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const [gift, setGift] = useState<{ item: TreasureId; isNew: boolean; from: string } | null>(null);
+  const [gift, setGift] = useState<{ item: TreasureId; isNew: boolean; from: string; visitor: boolean } | null>(null);
   /** Until Settings has been opened once. */
   const [welcome, setWelcome] = useState(loadWelcome);
   const [hint, setHint] = useState<GameId | null>(null);
   const [friends, setFriends] = useState<Friends | null>(null);
-  const [asking, setAsking] = useState(false);
+  /** The question that is open, which stays the same whatever arrives meanwhile. */
+  const [asking, setAsking] = useState<Question | null>(null);
   const busy = useRef(false);
   const latestPet = useRef<PetView | null>(null);
   const meadowButton = useRef<HTMLButtonElement>(null);
@@ -223,7 +225,7 @@ export function GameScreen({ session, onLogout }: Props) {
       update(res.state);
       setToast(null);
       setTimeout(() => {
-        if (latestPet.current?.id === res.state.id) setGift({ item: res.item, isNew: res.isNew, from: visitor ?? pet.name });
+        if (latestPet.current?.id === res.state.id) setGift({ item: res.item, isNew: res.isNew, from: visitor ?? pet.name, visitor: visitor !== null });
       }, GIFT_MESSAGE_DELAY_MS);
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) {
@@ -343,7 +345,7 @@ export function GameScreen({ session, onLogout }: Props) {
 
   // One question about friends at a time, for as long as nobody has answered it.
   const request = friends?.requests[0];
-  const question = request
+  const question: Question | null = request
     ? {
         line: (
           <>
@@ -355,13 +357,14 @@ export function GameScreen({ session, onLogout }: Props) {
             Be friends with <bdi>{request.name}</bdi>?
           </>
         ),
-        answer: (yes: boolean) => api.answerFriend(session.token, request.id, yes),
+        answer: (yes) => api.answerFriend(session.token, request.id, yes),
       }
     : friends?.ask
       ? {
           line: "Be friends with whoever gave you the egg?",
           title: "Ask whoever gave you the egg to be friends?",
-          answer: (yes: boolean) => api.askFriend(session.token, yes),
+          asksThem: true,
+          answer: (yes) => api.askFriend(session.token, yes),
         }
       : null;
 
@@ -446,7 +449,7 @@ export function GameScreen({ session, onLogout }: Props) {
         )}
         {gift ? (
           <p className="gift-result">
-            {gift.from} {gift.from === petName ? "found" : "brought"} you {withArticle(treasureName(gift.item))}!{gift.isNew && <span className="new">New!</span>}{" "}
+            {gift.from} {gift.visitor ? "brought" : "found"} you {withArticle(treasureName(gift.item))}!{gift.isNew && <span className="new">New!</span>}{" "}
             <button type="button" className="link inline" onClick={() => setPanel("treasures")}>
               See treasure box
             </button>
@@ -477,7 +480,7 @@ export function GameScreen({ session, onLogout }: Props) {
           </button>
         )}
         {question && (
-          <button type="button" className="egg-line" onClick={() => setAsking(true)}>
+          <button type="button" className="egg-line" onClick={() => setAsking(question)}>
             <span>{question.line}</span>
           </button>
         )}
@@ -498,16 +501,16 @@ export function GameScreen({ session, onLogout }: Props) {
       {showEgg && pet?.eggOffered && (
         <EggSheet petName={petName} onAccept={(name) => acceptEgg(pet.id, name)} onClose={closeEgg} />
       )}
-      {asking && question && (
+      {asking && (
         <AskSheet
-          title={question.title}
-          asksThem={!request}
+          title={asking.title}
+          asksThem={asking.asksThem}
           onAnswer={async (yes) => {
-            setFriends(await question.answer(yes));
-            setAsking(false);
+            setFriends(await asking.answer(yes));
+            setAsking(null);
           }}
           onLogout={onLogout}
-          onClose={() => setAsking(false)}
+          onClose={() => setAsking(null)}
         />
       )}
       {showSettings && (

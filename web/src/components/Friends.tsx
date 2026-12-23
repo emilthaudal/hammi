@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { api, friendError, UnauthorizedError } from "../api";
+import { api, ApiError, friendError, UnauthorizedError } from "../api";
 import type { Session } from "../storage";
 import type { Friend, FriendLink, Friends } from "../types";
 import { ShareLink } from "./Invite";
@@ -56,12 +56,22 @@ export function AskSheet({ title, asksThem, onAnswer, onLogout, onClose }: AskPr
   );
 }
 
-type LinkProps = { session: Session; friendKey: string; onClose: () => void; onLogout: () => void };
+type LinkProps = {
+  session: Session;
+  friendKey: string;
+  /** The link has been dealt with. */
+  onClose: () => void;
+  /** It couldn't be checked, and waits until the app opens again. */
+  onLater: () => void;
+  onLogout: () => void;
+};
 
 /** Someone who is logged in opened a friend link. */
-export function FriendLinkSheet({ session, friendKey, onClose, onLogout }: LinkProps) {
+export function FriendLinkSheet({ session, friendKey, onClose, onLater, onLogout }: LinkProps) {
   const [link, setLink] = useState<FriendLink | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  /** `dead` when the link itself is no good, so trying again is no use. */
+  const [error, setError] = useState<{ text: string; dead: boolean; tries: number } | null>(null);
+  const [tries, setTries] = useState(1);
 
   useEffect(() => {
     let gone = false;
@@ -71,12 +81,12 @@ export function FriendLinkSheet({ session, friendKey, onClose, onLogout }: LinkP
       .catch((e) => {
         if (gone) return;
         if (e instanceof UnauthorizedError) onLogout();
-        else setError(friendError(e));
+        else setError({ text: friendError(e), dead: e instanceof ApiError && (e.status === 404 || e.status === 400), tries });
       });
     return () => {
       gone = true;
     };
-  }, [session.token, friendKey, onLogout]);
+  }, [session.token, friendKey, onLogout, tries]);
 
   if (!link && !error) return null;
   if (link?.is === "new")
@@ -96,8 +106,21 @@ export function FriendLinkSheet({ session, friendKey, onClose, onLogout }: LinkP
         onClose={onClose}
       />
     );
+  if (!link && error && !error.dead)
+    return (
+      <Sheet labelledBy="friend-title" className="dialog" onClose={onLater}>
+        <h2 id="friend-title">Couldn't check the friend link</h2>
+        <p role="status">{error.text} The link waits here until then.</p>
+        <button type="button" className="btn wide" disabled={error.tries < tries} onClick={() => setTries(tries + 1)}>
+          Try again
+        </button>
+        <button type="button" className="btn secondary wide" onClick={onLater}>
+          Later
+        </button>
+      </Sheet>
+    );
   return (
-    <Sheet labelledBy="friend-title" className="dialog" onClose={onClose}>
+    <Sheet key="answer" labelledBy="friend-title" className="dialog" onClose={onClose}>
       <h2 id="friend-title">
         {!link ? (
           "This link didn't open"
@@ -111,7 +134,7 @@ export function FriendLinkSheet({ session, friendKey, onClose, onLogout }: LinkP
       </h2>
       <p>
         {!link
-          ? error
+          ? error?.text
           : link.is === "own"
             ? "Send it to someone with a household of their own, and your pets can visit each other."
             : "Your pets will visit each other now and then."}
