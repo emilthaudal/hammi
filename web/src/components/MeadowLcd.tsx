@@ -169,11 +169,15 @@ export function DecorationHandle({ scene, decoration, cell, held, onHold, onMove
       }}
       onPointerDown={(e) => {
         if (grip.current) return;
+        // So the arrow keys work after a drag. WebKit doesn't focus a button by itself.
+        e.currentTarget.focus({ preventScroll: true });
         e.currentTarget.setPointerCapture(e.pointerId);
         const [px, py] = pointer(e);
         grip.current = [px - cx, py - cy];
         onHold();
       }}
+      // Or WebKit takes the focus away again.
+      onMouseDown={(e) => e.preventDefault()}
       onPointerMove={(e) => {
         if (!grip.current || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
         const [px, py] = pointer(e);
@@ -182,7 +186,7 @@ export function DecorationHandle({ scene, decoration, cell, held, onHold, onMove
       onLostPointerCapture={drop}
       onKeyDown={onKeyDown}
       onKeyUp={drop}
-      onBlur={drop}
+      onBlur={() => !grip.current && drop()}
     />
   );
 }

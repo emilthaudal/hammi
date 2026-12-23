@@ -715,7 +715,7 @@ h2 {
   margin: 12px 0 0;
   padding: 0;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(max(68px, 20%), 1fr));
   gap: 8px;
 }
 
@@ -731,6 +731,7 @@ h2 {
   font-size: 0.7rem;
   line-height: 1.2;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .treasure svg {
@@ -741,7 +742,6 @@ h2 {
 
 .treasure strong {
   font-size: 0.75rem;
-  overflow-wrap: anywhere;
 }
 
 .treasure .count {

@@ -1209,6 +1209,9 @@ async fn decorating_together_never_loses_a_treasure() {
     assert_eq!(place(&tokens[0], json!({ "item": "marble", "at": [1, 1] })).await, 404);
     assert_eq!(place(&tokens[0], json!({ "item": "acorn", "at": [1001, 0] })).await, 400);
     assert_eq!(place(&tokens[0], json!({ "item": "acorn", "at": [0, -1] })).await, 400);
+    for at in [json!([1, 1]), Value::Null] {
+        assert_eq!(place(&tokens[0], json!({ "item": "acorn\0", "at": at })).await, 400);
+    }
     assert_eq!(place(&bo, json!({ "item": "acorn", "at": [1, 1] })).await, 404);
     assert_eq!(place(&bo, json!({ "item": "acorn", "at": null })).await, 200);
     assert_eq!(place("nonsense", json!({ "item": "acorn", "at": null })).await, 401);

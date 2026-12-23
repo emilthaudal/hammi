@@ -501,16 +501,17 @@ struct DecorateRes {
 
 /// Place, move or take back one of the household's treasures in the Meadow. The last one to move it wins.
 async fn decorate(State(s): State<Shared>, who: Member, Json(req): Json<DecorateReq>) -> ApiResult<Json<DecorateRes>> {
+    let item = clean_text("treasure", &req.item)?;
     match req.at {
         Some((x, y)) => {
             if !(0..=1000).contains(&x) || !(0..=1000).contains(&y) {
                 return Err(bad_request("that's outside the Meadow"));
             }
-            if !db::place(&s.pool, who.household_id, &Decoration { item: req.item, x, y }).await? {
+            if !db::place(&s.pool, who.household_id, &Decoration { item: item.into(), x, y }).await? {
                 return Err(ApiError(StatusCode::NOT_FOUND, "that one isn't in your treasure box".into()));
             }
         }
-        None => db::take_back(&s.pool, who.household_id, &req.item).await?,
+        None => db::take_back(&s.pool, who.household_id, item).await?,
     }
     Ok(Json(DecorateRes { decorations: db::decorations(&s.pool, who.household_id).await? }))
 }

@@ -106,9 +106,10 @@ export class MeadowScene {
   freeSpot(): [number, number] {
     const taken = this.decorations.map((d) => this.middleOf(d.x, d.y));
     const room = ([x, y]: [number, number]) => Math.min(...taken.map(([tx, ty]) => Math.hypot(tx - x, ty - y)));
-    const spots = Array.from({ length: 20 }, (_, i): [number, number] => [
-      this.cam + SIZE + scatter(i + 3) * (this.view - 2 * SIZE),
-      BACK + scatter(i + 11) * (MEADOW_H - BACK - SIZE),
+    // More than there are treasures, and random, so that two people decorating at once don't get the same one.
+    const spots = Array.from({ length: 60 }, (): [number, number] => [
+      this.cam + SIZE + Math.random() * (this.view - 2 * SIZE),
+      BACK + Math.random() * (MEADOW_H - BACK - SIZE),
     ]);
     return this.spotAt(...spots.reduce((best, spot) => (room(spot) > room(best) ? spot : best)));
   }
