@@ -242,7 +242,15 @@ async fn imports_everything_from_sqlite_once() {
     assert_eq!(special_days, json!([{ "month": 5, "day": 21, "text": "Happy secret day! 💐" }]));
 
     let imported: (Value, Value) = sqlx::query_as("SELECT pet, notify FROM pets").fetch_one(&pg).await.unwrap();
-    assert_eq!(imported, (pet, notify));
+    assert_eq!(imported.1, notify);
+    // The server adds the fields that are new since then, and changes none of the old ones.
+    for (key, value) in pet.as_object().unwrap().iter().filter(|(key, _)| *key != "care") {
+        assert_eq!(&imported.0[key], value, "{key}");
+    }
+    for (key, value) in pet["care"].as_object().unwrap() {
+        assert_eq!(&imported.0["care"][key], value, "{key}");
+    }
+    assert_eq!((&imported.0["secret_form"], &imported.0["fur"]), (&Value::Null, &Value::Null));
 
     let members: Vec<String> =
         sqlx::query_scalar("SELECT name FROM members ORDER BY name COLLATE \"C\"").fetch_all(&pg).await.unwrap();
@@ -908,6 +916,76 @@ async fn a_meadow_belongs_to_one_household() {
     assert_eq!(server.post("nonsense", &format!("meadow/{id}/cuddle"), json!({})).await.0, 401);
     assert_eq!(server.get(&ada, &format!("meadow/{id}")).await["events"].as_array().unwrap().len(), 1);
     assert_eq!(active_pet(&pg, b).await.0, other);
+}
+
+/// Put a pet straight into a household's Meadow, or an egg or pet at home.
+async fn add_pet(pg: &PgPool, household: i64, pet: &Value, in_meadow: bool) {
+    let sql = "INSERT INTO pets (household_id, pet, notify, created_at, moved_to_meadow_at)
+               VALUES ($1, $2, '{\"last_sent\": null, \"last_by_kind\": {}, \"pending\": []}', now(), CASE WHEN $3 THEN now() END)";
+    sqlx::query(sql).bind(household).bind(pet).bind(in_meadow).execute(pg).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_pet_from_before_the_album_stays_exactly_as_it_is() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    // Cared for in a way that would be a secret form today.
+    let mut old = live_pet();
+    old["care"] = json!({ "meals": 20, "snacks": 5, "plays": 24, "cleans": 20, "pets": 25 });
+    let household = add_household(&pg, "a", &old).await;
+    let token = server.login("a", "Emil").await;
+    server.post(&token, "action", json!({ "type": "pet" })).await;
+
+    let state = server.get(&token, "state").await;
+    assert_eq!((&state["stage"], &state["form"]), (&json!("adult"), &json!("chonky")));
+    assert_eq!((&state["secretForm"], &state["fur"]), (&Value::Null, &Value::Null), "null is the look it always had");
+    assert!(state["ageDays"].as_f64().unwrap() > 71.0);
+    let (_, saved, _) = active_pet(&pg, household).await;
+    for same in ["name", "hatched_at", "form", "favourite_food", "favourite_known", "birthdays"] {
+        assert_eq!(saved[same], old[same], "{same}");
+    }
+    let album = server.get(&token, "album").await;
+    assert_eq!(album["pets"].as_array().unwrap().len(), 1);
+    assert_eq!((&album["pets"][0]["form"], &album["pets"][0]["movedAt"]), (&json!("chonky"), &Value::Null));
+}
+
+#[tokio::test]
+async fn the_album_has_a_households_own_pets_at_home_and_in_the_meadow() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let mut starry = live_pet();
+    starry["name"] = json!("Stella");
+    starry["secret_form"] = json!("starry");
+    starry["fur"] = json!("midnight");
+    let a = add_household(&pg, "a", &live_pet()).await;
+    add_pet(&pg, a, &starry, true).await;
+    let b = add_household(&pg, "b", &adult(Utc::now())).await;
+    let (ada, bo) = (server.login("a", "Ada").await, server.login("b", "Bo").await);
+    let album = async |token: &str| -> Vec<Value> {
+        let pets = server.get(token, "album").await["pets"].as_array().unwrap().clone();
+        pets.iter().map(|p| json!([p["name"], p["form"], p["secretForm"], p["fur"], p["movedAt"].is_null()])).collect()
+    };
+    let stella = json!(["Stella", "chonky", "starry", "midnight", false]);
+    let nibbles = |at_home: bool| json!(["Nibbles", "chonky", null, null, at_home]);
+    assert_eq!(album(&ada).await, [stella.clone(), nibbles(true)]);
+    assert_eq!(album(&bo).await, [json!(["Nibbles", "fluffy", null, null, true])]);
+
+    // A new egg has a colour from the start, but nobody is told before it hatches.
+    let id = active_pet(&pg, a).await.0;
+    let (status, egg) = server.post(&ada, "egg", json!({ "pet": id, "name": "Pip" })).await;
+    assert_eq!((status, &egg["stage"], &egg["fur"]), (StatusCode::OK, &json!("egg"), &Value::Null));
+    let (_, mut pip, _) = active_pet(&pg, a).await;
+    let fur = pip["fur"].clone();
+    assert!(fur.is_string());
+    assert_eq!(album(&ada).await, [stella.clone(), nibbles(false)]);
+
+    pip["egg_found_at"] = json!(Utc::now() - chrono::Duration::minutes(6));
+    let sql = "UPDATE pets SET pet = $1 WHERE household_id = $2 AND moved_to_meadow_at IS NULL";
+    sqlx::query(sql).bind(&pip).bind(a).execute(&pg).await.unwrap();
+    assert_eq!(server.get(&ada, "state").await["fur"], fur);
+    assert_eq!(album(&ada).await, [stella, nibbles(false), json!(["Pip", null, null, fur, true])]);
+    assert_eq!(album(&bo).await.len(), 1);
+    assert_eq!(active_pet(&pg, b).await.1["name"], "Nibbles");
 }
 
 #[tokio::test]

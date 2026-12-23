@@ -1,14 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, UnauthorizedError } from "../api";
 import { foodById } from "../game/foods";
+import { formOf } from "../game/looks";
 import { MeadowScene } from "../game/meadow";
+import { DATES } from "../time";
 import type { MeadowPet, PetEvent } from "../types";
 import { DiaryList } from "./LogPanel";
 import { MeadowLcd } from "./MeadowLcd";
 
 type Props = { token: string; petName: string; onClose: () => void; onUnauthorized: () => void };
 
-const DATES = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric" });
 const OFFLINE = "Couldn't reach the Meadow. Try again in a moment.";
 
 /** Where the household's former pets live. */
@@ -95,7 +96,7 @@ export function Meadow({ token, petName, onClose, onUnauthorized }: Props) {
         <section className="card meadow-card" aria-label={pet.name}>
           <h2>{pet.name}</h2>
           <p className="muted small">
-            A {pet.form} hamster, raised {DATES.formatRange(new Date(pet.hatchedAt), new Date(pet.movedAt))}
+            A {formOf(pet)} hamster{pet.fur && ` with ${pet.fur} fur`}, raised {DATES.formatRange(new Date(pet.hatchedAt), new Date(pet.movedAt))}
           </p>
           <p className="small">
             Moved here {Math.floor((Date.parse(pet.movedAt) - Date.parse(pet.hatchedAt)) / 86_400_000)} days old.

@@ -639,10 +639,16 @@ h2 {
   text-underline-offset: 3px;
 }
 
-.header-actions {
+/* What the diary keeps besides its lines. */
+.shelf {
   display: flex;
-  align-items: center;
-  gap: 14px;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.shelf .chip {
+  flex: 1;
+  min-height: 44px;
 }
 
 .chip {
@@ -730,6 +736,95 @@ h2 {
 .treasure.crown.found strong,
 .treasure.crown.found .muted {
   color: #6b4a12;
+}
+
+/* ---------- Album ---------- */
+
+.album {
+  margin-top: 14px;
+}
+
+.album > p {
+  margin: 0;
+  line-height: 1.4;
+}
+
+.album h3 {
+  margin: 18px 0 8px;
+  font-size: 0.95rem;
+}
+
+.tiles {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.tiles.by-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.tiles.by-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.tile {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 0 0 8px;
+  border: 2px solid var(--field-edge);
+  border-radius: 12px;
+  background: var(--field);
+  overflow: hidden;
+  text-align: center;
+  font-size: 0.75rem;
+  line-height: 1.3;
+}
+
+/* The canvas is the lit part of a wider screen. */
+.tile canvas {
+  box-sizing: content-box;
+  padding: 0 50%;
+  margin-bottom: 6px;
+  background: #b9c597;
+}
+
+.tile strong {
+  font-size: 0.85rem;
+}
+
+.tile span {
+  padding: 0 6px;
+}
+
+button.tile {
+  transition: transform 0.12s ease-out;
+}
+
+button.tile:active {
+  transform: scale(0.97);
+}
+
+button.tile[aria-expanded="true"] {
+  border-color: var(--accent);
+}
+
+.who {
+  grid-column: 1 / -1;
+  padding: 4px 4px 8px;
+  font-size: 0.9rem;
+  line-height: 1.4;
+}
+
+.who p {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
 }
 
 .error {

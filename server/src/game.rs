@@ -19,6 +19,9 @@ const FAVOURITE_BONUS_FUN: f64 = 8.0;
 const WISH_CHANCE_PER_MINUTE: f64 = 1.0 / 240.0;
 const WISH_LASTS: Duration = Duration::hours(2);
 const WISH_BONUS_FUN: f64 = 15.0;
+const STARRY_WISHES: u32 = 7;
+const BLOSSOM_LEAST: u32 = 4;
+const DREAMY_NIGHTS: u32 = 3;
 /// From this age on the household may start a new egg.
 const NEW_EGG_AFTER: Duration = Duration::days(14);
 /// How long a woken-up Hammi stays awake with nobody doing anything, by lights on / off.
@@ -66,7 +69,7 @@ pub struct Wish {
     pub until: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Game {
     #[default]
@@ -103,6 +106,51 @@ pub enum Form {
     Snuggly,
 }
 
+/// Grown into instead of the usual form after a particular, kind way of caring. See docs/DESIGN.md.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecretForm {
+    Starry,
+    Curious,
+    Blossom,
+    Dreamy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fur {
+    Honey,
+    Snow,
+    Cocoa,
+    Marmalade,
+    Cookie,
+    Midnight,
+}
+
+impl Fur {
+    /// Each colour with its chance in percent.
+    const CHANCES: [(Fur, f64); 6] = [
+        (Fur::Honey, 26.0),
+        (Fur::Snow, 22.0),
+        (Fur::Cocoa, 22.0),
+        (Fur::Marmalade, 18.0),
+        (Fur::Cookie, 8.0),
+        (Fur::Midnight, 4.0),
+    ];
+
+    /// `roll` is uniform in [0, 1).
+    fn pick(roll: f64) -> Fur {
+        let mut left = roll * 100.0;
+        for (fur, chance) in Fur::CHANCES {
+            if left < chance {
+                return fur;
+            }
+            left -= chance;
+        }
+        Fur::Honey
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mood {
@@ -118,6 +166,16 @@ pub struct Care {
     pub plays: u32,
     pub cleans: u32,
     pub pets: u32,
+    #[serde(default)]
+    pub wishes: u32,
+    /// Nights slept through to the morning with the lights off.
+    #[serde(default)]
+    pub cosy_nights: u32,
+    /// Every different food eaten and game played.
+    #[serde(default)]
+    pub foods: Vec<Food>,
+    #[serde(default)]
+    pub games: Vec<Game>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +188,12 @@ pub struct Pet {
     pub hatched_at: Option<DateTime<Utc>>,
     pub stage: Stage,
     pub form: Option<Form>,
+    /// Shown instead of `form`, which stays what it would have been for older versions of the app.
+    #[serde(default)]
+    pub secret_form: Option<SecretForm>,
+    /// None for a pet from before there were colours, which looks like `Honey`.
+    #[serde(default)]
+    pub fur: Option<Fur>,
     pub fullness: f64,
     pub fun: f64,
     pub energy: f64,
@@ -297,8 +361,34 @@ pub fn is_quiet_hours(at: DateTime<Utc>, tz: Tz) -> bool {
     t >= NaiveTime::from_hms_opt(22, 0, 0).unwrap() || t < NaiveTime::from_hms_opt(8, 0, 0).unwrap()
 }
 
+fn add_new<T: PartialEq>(seen: &mut Vec<T>, item: T) {
+    if !seen.contains(&item) {
+        seen.push(item);
+    }
+}
+
+impl Care {
+    /// The first one that fits, the hardest to come by first.
+    fn secret_form(&self) -> Option<SecretForm> {
+        let kinds = [self.meals + self.snacks, self.plays, self.cleans, self.pets];
+        let (least, most) = (*kinds.iter().min().unwrap(), *kinds.iter().max().unwrap());
+        if self.wishes >= STARRY_WISHES {
+            Some(SecretForm::Starry)
+        } else if self.foods.len() == Food::ALL.len() && self.games.len() == 3 {
+            Some(SecretForm::Curious)
+        } else if least >= BLOSSOM_LEAST && 2 * least >= most {
+            Some(SecretForm::Blossom)
+        } else if self.cosy_nights >= DREAMY_NIGHTS {
+            Some(SecretForm::Dreamy)
+        } else {
+            None
+        }
+    }
+}
+
 impl Pet {
-    pub fn new(now: DateTime<Utc>) -> Self {
+    /// A new egg. `roll` is uniform in [0, 1) and decides its colour.
+    pub fn new(now: DateTime<Utc>, roll: f64) -> Self {
         Pet {
             name: "Hammi".into(),
             created_at: now,
@@ -306,6 +396,8 @@ impl Pet {
             hatched_at: None,
             stage: Stage::Egg,
             form: None,
+            secret_form: None,
+            fur: Some(Fur::pick(roll)),
             fullness: 70.0,
             fun: 70.0,
             energy: 100.0,
@@ -349,9 +441,9 @@ impl Pet {
     }
 
     /// The egg that takes this pet's place, found by whoever accepted it.
-    pub fn successor(&self, name: String, now: DateTime<Utc>) -> Pet {
+    pub fn successor(&self, name: String, now: DateTime<Utc>, roll: f64) -> Pet {
         // This pet already marked today's special day, if there is one.
-        Pet { name, egg_found_at: Some(now), last_local_date: self.last_local_date, ..Pet::new(now) }
+        Pet { name, egg_found_at: Some(now), last_local_date: self.last_local_date, ..Pet::new(now, roll) }
     }
 
     /// What Hammi is celebrating today, if anything: (kind, text) with kind "special" or "birthday".
@@ -423,6 +515,9 @@ impl Pet {
             }
             let done = if self.napping { self.energy >= 100.0 } else { !night };
             if done {
+                if !self.napping && self.lights_off {
+                    self.care.cosy_nights += 1;
+                }
                 self.asleep = false;
                 self.napping = false;
                 self.lights_off = false;
@@ -478,6 +573,7 @@ impl Pet {
             } else if self.stage == Stage::Kid && age >= Duration::hours(ADULT_AT_HOURS) {
                 self.stage = Stage::Adult;
                 self.form = Some(self.adult_form());
+                self.secret_form = self.care.secret_form();
                 out.push(Happening::Grew(Stage::Adult));
             }
             if age >= Duration::days(7 * (self.birthdays as i64 + 1)) {
@@ -500,13 +596,14 @@ impl Pet {
     }
 
     /// The kind of care Hammi got most decides its adult form. Ties go to snuggly.
+    /// There is never more to clean up than there were meals, so a clean counts for one and a half.
     fn adult_form(&self) -> Form {
         let c = &self.care;
         let candidates = [
-            (Form::Snuggly, c.pets),
-            (Form::Chonky, c.meals + c.snacks),
-            (Form::Zoomy, c.plays),
-            (Form::Fluffy, c.cleans),
+            (Form::Snuggly, 2 * c.pets),
+            (Form::Chonky, 2 * (c.meals + c.snacks)),
+            (Form::Zoomy, 2 * c.plays),
+            (Form::Fluffy, 3 * c.cleans),
         ];
         // max_by_key returns the last max, so iterate reversed to make the first entry win ties.
         candidates.iter().rev().max_by_key(|(_, n)| *n).map(|(f, _)| *f).unwrap()
@@ -537,6 +634,7 @@ impl Pet {
         let granted = outcome.log.is_some() || outcome.reaction == "love";
         if granted && self.wish.is_some_and(|w| w.kind == action.kind) {
             self.wish = None;
+            self.care.wishes += 1;
             self.fun = (self.fun + WISH_BONUS_FUN).min(100.0);
             outcome.reaction = "delighted";
             outcome.log = Some(format!("granted {}'s wish for {}", self.name, action.kind.wish_noun()));
@@ -570,8 +668,9 @@ impl Pet {
                 self.fullness += 35.0;
                 self.poops_due.push(now + Duration::minutes(poop_delay_minutes));
                 self.care.meals += 1;
-                let food = food.unwrap_or(Food::Seeds).serving();
-                Outcome::logged("yum", format!("fed {name} {food}"))
+                let food = food.unwrap_or(Food::Seeds);
+                add_new(&mut self.care.foods, food);
+                Outcome::logged("yum", format!("fed {name} {}", food.serving()))
             }
             ActionKind::Snack => {
                 self.recent_snacks.retain(|t| now - *t < SNACK_WINDOW);
@@ -585,14 +684,16 @@ impl Pet {
                     self.last_counted_snack = Some(now);
                     self.care.snacks += 1;
                 }
-                let food = food.unwrap_or(Food::Sunflower).serving();
-                Outcome::logged("yum", format!("gave {name} {food}"))
+                let food = food.unwrap_or(Food::Sunflower);
+                add_new(&mut self.care.foods, food);
+                Outcome::logged("yum", format!("gave {name} {}", food.serving()))
             }
             ActionKind::Play => {
                 let won = won.min(5);
                 self.fun += 10.0 + 6.0 * won as f64;
                 self.energy -= 8.0;
                 self.care.plays += 1;
+                add_new(&mut self.care.games, game);
                 Outcome::logged("happy", format!("played {} with {name} and won {won}/5", game.title()))
             }
             ActionKind::Clean => {
@@ -654,7 +755,7 @@ mod tests {
     }
 
     fn hatched(now: DateTime<Utc>) -> Pet {
-        let mut p = Pet::new(now - Duration::minutes(6));
+        let mut p = Pet::new(now - Duration::minutes(6), 0.0);
         p.find_egg(now - Duration::minutes(6));
         p.t(now);
         p
@@ -768,7 +869,7 @@ mod tests {
 
     #[test]
     fn egg_waits_to_be_found_then_hatches_after_five_minutes() {
-        let mut p = Pet::new(noon());
+        let mut p = Pet::new(noon(), 0.0);
         assert!(p.t(noon() + Duration::hours(3)).is_empty(), "nobody has logged in yet");
         assert_eq!(p.hatches_at(), None);
 
@@ -898,6 +999,135 @@ mod tests {
         assert!(p.a(ActionKind::Pet, 0, 0, noon() + Duration::minutes(5)).log.is_none());
         assert!(p.a(ActionKind::Pet, 0, 0, noon() + Duration::minutes(10)).log.is_some());
         assert_eq!(p.care.pets, 2);
+    }
+
+    #[test]
+    fn colours_have_the_chances_they_say() {
+        assert_eq!(Fur::CHANCES.iter().map(|(_, chance)| chance).sum::<f64>(), 100.0);
+        assert_eq!([0.0, 0.25, 0.27, 0.95, 0.97, 0.999].map(Fur::pick), {
+            use Fur::*;
+            [Honey, Honey, Snow, Cookie, Midnight, Midnight]
+        });
+    }
+
+    #[test]
+    fn a_child_from_before_secret_forms_grows_up_as_usual() {
+        let mut p = hatched(noon());
+        p.care.plays = 20;
+        let mut json = serde_json::to_value(&p).unwrap();
+        for new in ["secret_form", "fur"] {
+            json.as_object_mut().unwrap().remove(new);
+        }
+        for new in ["wishes", "cosy_nights", "foods", "games"] {
+            json["care"].as_object_mut().unwrap().remove(new);
+        }
+        let mut p: Pet = serde_json::from_value(json).unwrap();
+        p.t(noon() + Duration::hours(97));
+        assert_eq!((p.form, p.secret_form, p.fur), (Some(Form::Zoomy), None, None));
+    }
+
+    /// How one made-up household looks after its first egg.
+    struct Habits {
+        visits: usize,
+        /// Chances per visit.
+        play: f64,
+        cuddle: f64,
+        snack: f64,
+        clean: f64,
+        /// Chance of seeing and granting a wish, of trying something else than the usual food or game, and of
+        /// turning the lights off at night.
+        wish: f64,
+        variety: f64,
+        lights: f64,
+    }
+
+    impl Habits {
+        fn raise(&self, roll: &mut dyn FnMut() -> f64) -> Pet {
+            let mut p = hatched(noon());
+            let mut now = noon();
+            while p.stage != Stage::Adult {
+                now += Duration::minutes(10);
+                p.tick(now, &mut Ctx { tz: TZ, special_days: &[], roll });
+                let hour = now.with_timezone(&TZ).hour();
+                if p.asleep && hour == 21 && now.minute() == 50 && roll() < self.lights {
+                    p.a(ActionKind::Lights, 0, 0, now);
+                }
+                // The wish push brings some people back; anyone else sees it when they drop by.
+                let visit = !p.asleep && roll() < self.visits as f64 / 84.0;
+                if let Some(wish) = p.wish
+                    && (visit || roll() < 0.05)
+                    && roll() < self.wish
+                {
+                    self.act(&mut p, wish.kind, now, roll);
+                }
+                if !visit {
+                    continue;
+                }
+                if p.fullness < 60.0 {
+                    self.act(&mut p, ActionKind::Meal, now, roll);
+                }
+                for (kind, chance) in [
+                    (ActionKind::Clean, self.clean),
+                    (ActionKind::Play, self.play),
+                    (ActionKind::Pet, self.cuddle),
+                    (ActionKind::Snack, self.snack),
+                ] {
+                    if roll() < chance {
+                        self.act(&mut p, kind, now, roll);
+                    }
+                }
+            }
+            p
+        }
+
+        fn act(&self, p: &mut Pet, kind: ActionKind, now: DateTime<Utc>, roll: &mut dyn FnMut() -> f64) {
+            let other = if roll() < self.variety { 1 + (roll() * 2.0) as usize } else { 0 };
+            let food = match kind {
+                ActionKind::Meal => Some(Food::ALL[other]),
+                ActionKind::Snack => Some(Food::ALL[3 + other]),
+                _ => None,
+            };
+            let game = [Game::Leftright, Game::Catch, Game::Jump][other];
+            p.act(Action { kind, won: 3, game, food }, 90, now);
+        }
+    }
+
+    /// Run with `--nocapture` to see how often each form comes up.
+    #[test]
+    fn every_form_comes_up_in_ordinary_households() {
+        use rand::{rngs::StdRng, RngExt, SeedableRng};
+        const EACH: usize = 100;
+        let usual = Habits { visits: 5, play: 0.4, cuddle: 0.5, snack: 0.3, clean: 0.6, wish: 0.4, variety: 0.15, lights: 0.2 };
+        let households = [
+            ("busy, two visits a day", Habits { visits: 2, ..usual }),
+            ("feeds and treats", Habits { snack: 0.9, play: 0.2, cuddle: 0.3, ..usual }),
+            ("plays a lot", Habits { play: 1.0, cuddle: 0.3, ..usual }),
+            ("keeps it tidy", Habits { visits: 9, clean: 1.0, play: 0.1, cuddle: 0.1, snack: 0.0, ..usual }),
+            ("cuddles a lot", Habits { visits: 8, cuddle: 1.0, ..usual }),
+            ("a bit of everything", Habits { visits: 6, play: 0.5, cuddle: 0.5, snack: 0.1, clean: 1.0, ..usual }),
+            ("tries new things", Habits { variety: 0.7, snack: 0.6, play: 0.6, ..usual }),
+            ("grants wishes", Habits { visits: 7, wish: 1.0, ..usual }),
+            ("tucks it in at night", Habits { lights: 0.9, ..usual }),
+        ];
+        let forms = ["chonky", "zoomy", "fluffy", "snuggly", "starry", "curious", "blossom", "dreamy"];
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut total = [0; 8];
+        println!("{:24}{}", "", forms.map(|f| format!("{f:>9}")).concat());
+        for (label, habits) in households {
+            let mut row = [0; 8];
+            for _ in 0..EACH {
+                let p = habits.raise(&mut || rng.random());
+                let form = serde_json::to_value(p.secret_form).unwrap();
+                let form = if form.is_null() { serde_json::to_value(p.form).unwrap() } else { form };
+                row[forms.iter().position(|f| form == *f).unwrap()] += 1;
+            }
+            println!("{label:24}{}", row.map(|n| format!("{n:>9}")).concat());
+            for (sum, n) in total.iter_mut().zip(row) {
+                *sum += n;
+            }
+        }
+        println!("{:24}{}", "all", total.map(|n| format!("{n:>9}")).concat());
+        assert!(total.iter().all(|n| *n >= 20), "{total:?}");
     }
 
     #[test]

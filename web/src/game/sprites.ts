@@ -1,4 +1,4 @@
-import type { Form } from "../types";
+import type { Form, Fur, PetView, SecretForm } from "../types";
 import { bitmap, clone, stamp, type Bitmap } from "./frame";
 
 // `.` transparent, `o` unlit fill, `+` mid shade, `#` dark.
@@ -22,6 +22,10 @@ export type Face = {
 
 export type Body = {
   frames: Bitmap[];
+  /** What it wears or holds, by frame, so that a fur colour only colours the fur. */
+  worn?: [Bitmap, number, number][][];
+  /** Worn when it has no other hat on. */
+  cap?: Hat;
   face: Face;
   /** Milliseconds per wander step. */
   step: number;
@@ -162,10 +166,8 @@ const fluffyRows = (fringe: string) => [
 const bow = bitmap(["##.#.##", "#+###+#", "##.#.##"]);
 
 const fluffy: Body = {
-  frames: [
-    stamp(bitmap(fluffyRows("..#.#.#.#.#.#.#.#..")), bow, 6, 0),
-    stamp(bitmap(fluffyRows("...#.#.#...#.#.#...")), bow, 6, 0),
-  ],
+  frames: [bitmap(fluffyRows("..#.#.#.#.#.#.#.#..")), bitmap(fluffyRows("...#.#.#...#.#.#..."))],
+  worn: [[[bow, 6, 0]], [[bow, 6, 0]]],
   face: { cx: 9, eyeY: 6, eyeL: 5, eyeW: 2, eyeH: 3, mouthY: 9 },
   step: 400,
 };
@@ -194,16 +196,250 @@ const smallHeart = bitmap([".......", "..#.#..", ".#o#+#.", ".#+++#.", "..#+#.."
 const paws = bitmap(["#o#.....#o#", ".#.......#."]);
 
 const snuggly: Body = {
-  frames: [
-    stamp(stamp(bitmap(snugglyRows), bigHeart, 5, 9), paws, 3, 10),
-    stamp(stamp(bitmap(snugglyRows), smallHeart, 5, 9), paws, 3, 10),
+  frames: [bitmap(snugglyRows), bitmap(snugglyRows)],
+  worn: [
+    [[bigHeart, 5, 9], [paws, 3, 10]],
+    [[smallHeart, 5, 9], [paws, 3, 10]],
   ],
   face: { cx: 8, eyeY: 5, eyeL: 4, eyeW: 2, eyeH: 2, mouthY: 7, sleepy: true },
   step: 600,
 };
 
+// --- The secret forms.
+
+/** Peeks out of a big flower. */
+const blossomRows = (feet: string) => [
+  ".....................",
+  ".....................",
+  ".....##.......##.....",
+  "....#++#######++#....",
+  "....#+##+++++##+#....",
+  "....#++ooooooo++#....",
+  "...#+ooooooooooo+#...",
+  "...#ooooooooooooo#...",
+  "...#ooooooooooooo#...",
+  "...#++ooooooooo++#...",
+  "....#ooooooooooo#....",
+  ".....##ooooooo##.....",
+  ".....#o#######o#.....",
+  "....#ooooooooooo#....",
+  "....#ooooooooooo#....",
+  ".....###########.....",
+  feet,
+];
+const petals = bitmap([
+  "........#####........",
+  "..###..#wwwww#..###..",
+  ".#www..#w+++w#..www#.",
+  ".#w+.............+w#.",
+  ".###.............###.",
+  "#ww+.............+ww#",
+  "#w+...............+w#",
+  "#ww...............ww#",
+  ".##...............##.",
+  "#ww...............ww#",
+  "#ww+.............+ww#",
+  ".#www...........www#.",
+  "..###...........###..",
+  "..#++...........++#..",
+  "...##...........##...",
+]);
+
+const blossom: Body = {
+  frames: [bitmap(blossomRows(".....##.......##.....")), bitmap(blossomRows("......##.....##......"))],
+  worn: [[[petals, 0, 0]], [[petals, 0, 0]]],
+  face: { cx: 10, eyeY: 6, eyeL: 6, eyeW: 2, eyeH: 2, mouthY: 8 },
+  step: 420,
+};
+
+const dreamyRows = [
+  "..##.........##..",
+  ".#++#.#####.#++#.",
+  ".#+##+++++++##+#.",
+  ".#+++++++++++++#.",
+  "#+++ooooooooo+++#",
+  "#+ooooooooooooo+#",
+  "#ooooooooooooooo#",
+  "#++ooooooooooo++#",
+  ".#ooooooooooooo#.",
+  "#ooooooooooooooo#",
+  "#ooooooooooooooo#",
+  "#ooooooooooooooo#",
+  "#ooooooooooooooo#",
+  ".#ooooooooooooo#.",
+  "..#############..",
+  "...##.......##...",
+];
+const nightcap: Hat = {
+  bmp: bitmap([
+    "....####....",
+    "..##++oo##..",
+    ".#oo++oo++#.",
+    ".#oo++###+#.",
+    "#+oo++#..##.",
+    "#+oo++#.#oo#",
+    "#########oo#",
+    "#ooooooo###.",
+    "#########...",
+  ]),
+  x: 4,
+};
+/** A cuddly moon. */
+const moonToy = bitmap(["..###...", ".#yy#...", "#yy#....", "#yy#..#.", "#yyy##y#", ".#yyyy#.", "..####.."]);
+
+const dreamy: Body = {
+  frames: [bitmap(dreamyRows), bitmap(dreamyRows)],
+  worn: [[[moonToy, 4, 9]], [[moonToy, 4, 9]]],
+  cap: nightcap,
+  face: { cx: 8, eyeY: 5, eyeL: 4, eyeW: 2, eyeH: 2, mouthY: 6, sleepy: true },
+  step: 640,
+};
+
+const curiousRows = (feet: string) => [
+  "..##...........##..",
+  ".#++#.#######.#++#.",
+  ".#+##+++++++++##+#.",
+  ".#+++++++++++++++#.",
+  "#++ooooooooooooo++#",
+  "#ooooooooooooooooo#",
+  "#ooooooooooooooooo#",
+  "#ooooooooooooooooo#",
+  "#ooooooooooooooooo#",
+  "#ooooooooooooooooo#",
+  "#++ooooooooooooo++#",
+  "#ooooooooooooooooo#",
+  ".#ooooooooooooooo#.",
+  ".#ooooooooooooooo#.",
+  ".#ooooooooooooooo#.",
+  "..#ooooooooooooo#..",
+  "...#############...",
+  feet,
+];
+const glasses = bitmap([".###.....###.", "#www#...#www#", "#www#####www#", "#www#...#www#", "#www#...#www#", ".###.....###."]);
+const scarf = bitmap(["#+++++++++++#", ".####+++####.", "....#+++#....", ".....###....."]);
+const explorerHat: Hat = {
+  bmp: bitmap([
+    "..##...##..",
+    ".#++###++#.",
+    ".#+++++++#.",
+    ".#wwwwwww#.",
+    "###########",
+    "#+++++++++#",
+    ".#########.",
+  ]),
+  x: 5,
+};
+
+const curious: Body = {
+  frames: [bitmap(curiousRows("...##.........##...")), bitmap(curiousRows("....##.......##...."))],
+  worn: [[[glasses, 3, 4], [scarf, 3, 12]], [[glasses, 3, 4], [scarf, 3, 12]]],
+  cap: explorerHat,
+  face: { cx: 9, eyeY: 6, eyeL: 5, eyeW: 1, eyeH: 2, mouthY: 10 },
+  step: 260,
+};
+
+const starryRows = (feet: string) =>
+  [
+    ".##.........##.",
+    "#++#.#####.#++#",
+    "#+##+++++++##+#",
+    ".#+++++++++++#.",
+    "#++ooooooooo++#",
+    "#ooooooooooooo#",
+    "#ooooooooooooo#",
+    "#++ooooooooo++#",
+    ".#ooooooooooo#.",
+    ".#ooooooooooo#.",
+    "#ooooooooooooo#",
+    "#ooooooooooooo#",
+    "#ooooooooooooo#",
+    ".#ooooooooooo#.",
+    "..###########..",
+    feet,
+  ].map((row) => "....." + row);
+/** Flies out behind it, on the left. */
+const cape = [
+  bitmap(["....##", "..##+#", "##+++#", "#++++#", ".#+++#", "..####"]),
+  bitmap(["....##", "...#+#", "..#++#", ".#+++#", "#++++#", "######"]),
+];
+const star = [
+  bitmap(["....#....", "####y####", "#yyyyyyy#", ".##yyy##.", ".#yy#yy#.", ".##...##."]),
+  bitmap(["....#....", "####w####", "#yywwwyy#", ".##ywy##.", ".#yy#yy#.", ".##...##."]),
+];
+
+const starry: Body = {
+  frames: [bitmap(starryRows("..##.......##..")), bitmap(starryRows("...##.....##..."))],
+  worn: [
+    [[cape[0], 0, 8], [star[0], 8, 9]],
+    [[cape[1], 0, 8], [star[1], 8, 9]],
+  ],
+  face: { cx: 12, eyeY: 4, eyeL: 8, eyeW: 2, eyeH: 3, mouthY: 6 },
+  step: 300,
+};
+
 export const BODIES = { baby, kid } as const;
-export const ADULTS: Record<Form, Body> = { chonky, zoomy, fluffy, snuggly };
+export const ADULTS: Record<Form | SecretForm, Body> = { chonky, zoomy, fluffy, snuggly, blossom, dreamy, curious, starry };
+
+// --- Fur colours. Each has its own tint and its own markings, so they also differ without the tint.
+
+/** The tints' shades in a frame; see `PALETTES`. */
+export const TINTS = { snow: 3, cocoa: 4, marmalade: 5, cookie: 6, midnight: 7 } as const;
+
+/** Where a fur pixel is, for the markings. */
+type Spot = { v: number; x: number; y: number; ear: boolean; face: Face; h: number };
+
+/** In the light mask around the eyes and mouth. */
+const muzzle = ({ x, y, face }: Spot) => ((x - face.cx) / (face.cx - face.eyeL + 1.6)) ** 2 + ((y - face.mouthY + 0.8) / 3.1) ** 2 < 1;
+const tummy = ({ x, y, face, h }: Spot) => ((x - face.cx) / 4.6) ** 2 + ((y - h + 2) / 3.6) ** 2 < 1;
+
+/** The shade of each fur pixel, from its shade in `honey`. */
+const MARKINGS: Record<Exclude<Fur, "honey">, (s: Spot) => number> = {
+  snow: (s) => (s.ear ? 1 : TINTS.snow),
+  cocoa: (s) => (s.v === 0 && (muzzle(s) || tummy(s)) ? 0 : TINTS.cocoa),
+  marmalade: (s) => {
+    const side = Math.abs(s.x - s.face.cx) > s.face.cx - s.face.eyeL + 1;
+    return s.v === 1 || (side && s.y % 2 === 0) ? TINTS.marmalade : 0;
+  },
+  cookie: (s) => {
+    if (s.ear) return 2;
+    const dx = Math.abs(s.x - s.face.cx) - (s.face.cx - s.face.eyeL - (s.face.eyeW - 1) / 2);
+    const dy = s.y - s.face.eyeY - (s.face.eyeH - 1) / 2;
+    const patch = (dx / (s.face.eyeW / 2 + 1)) ** 2 + (dy / (s.face.eyeH / 2 + 1)) ** 2 < 1;
+    return patch || s.y > s.face.mouthY + 2 ? TINTS.cookie : 0;
+  },
+  midnight: (s) => ((s.v === 0 && muzzle(s)) || (s.x * 5 + s.y * 7) % 23 === 0 ? 0 : TINTS.midnight),
+};
+
+const coats = new Map<string, Body>();
+
+/** The body in a fur colour, wearing its things. An unknown colour, from a newer server, looks like honey. */
+export function coat(name: keyof typeof BODIES | keyof typeof ADULTS, fur: Fur | null): Body {
+  const key = `${name} ${fur}`;
+  const known = coats.get(key);
+  if (known) return known;
+  const plain = name === "baby" || name === "kid" ? BODIES[name] : ADULTS[name];
+  const mark = fur && fur !== "honey" ? MARKINGS[fur] : undefined;
+  const frames = plain.frames.map((frame, i) => {
+    const b = clone(frame);
+    if (mark)
+      b.data.forEach((v, at) => {
+        const [x, y] = [at % b.w, Math.floor(at / b.w)];
+        const ear = v === 1 && y < 3 && Math.abs(x - plain.face.cx) > plain.face.cx - plain.face.eyeL;
+        if (v === 0 || v === 1) b.data[at] = mark({ v, x, y, ear, face: plain.face, h: b.h });
+      });
+    plain.worn?.[i].forEach(([thing, x, y]) => stamp(b, thing, x, y));
+    return b;
+  });
+  const body = { ...plain, frames };
+  coats.set(key, body);
+  return body;
+}
+
+/** An adult's body. `secretForm` can be one that only a newer app knows. */
+export function adultBody(p: Pick<PetView, "form" | "secretForm" | "fur">): Body {
+  const name = p.secretForm && p.secretForm in ADULTS ? p.secretForm : (p.form ?? "snuggly");
+  return coat(name, p.fur);
+}
 
 export const egg = bitmap([
   "...####...",
@@ -296,7 +532,8 @@ export const heartOutline = bitmap([".#.#.", "#o#o#", ".#o#.", "..#.."]);
 // --- Hats. Each sits with its bottom row on the hamster's head; `x` is the column over the face centre.
 
 export type HatKind = "party" | "pumpkin" | "santa" | "heart";
-export const HATS: Record<HatKind, { bmp: Bitmap; x: number; lift?: number }> = {
+export type Hat = { bmp: Bitmap; x: number; lift?: number };
+export const HATS: Record<HatKind, Hat> = {
   party: {
     bmp: bitmap([".#.#.", "..#..", "..#..", ".###.", ".#o#.", "#####", "#o#o#", "#####"]),
     x: 2,

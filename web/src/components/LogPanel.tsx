@@ -1,22 +1,25 @@
 import { timeAgo } from "../time";
 import type { PetEvent } from "../types";
 
-type Props = { petName: string; events: PetEvent[]; onClose: () => void; onTreasures: () => void };
+type Props = { petName: string; events: PetEvent[]; onClose: () => void; onTreasures: () => void; onAlbum: () => void };
 
-export function LogPanel({ petName, events, onClose, onTreasures }: Props) {
+export function LogPanel({ petName, events, onClose, onTreasures, onAlbum }: Props) {
   return (
     <section className="card log" aria-label={`${petName}'s diary`}>
       <header>
         <h2>Diary</h2>
-        <div className="header-actions">
-          <button type="button" className="chip" onClick={onTreasures}>
-            Treasure box
-          </button>
-          <button type="button" className="link" onClick={onClose}>
-            Close
-          </button>
-        </div>
+        <button type="button" className="link" onClick={onClose}>
+          Close
+        </button>
       </header>
+      <div className="shelf">
+        <button type="button" className="chip" onClick={onTreasures}>
+          Treasure box
+        </button>
+        <button type="button" className="chip" onClick={onAlbum}>
+          Album
+        </button>
+      </div>
       <DiaryList events={events} />
     </section>
   );

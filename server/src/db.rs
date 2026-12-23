@@ -106,10 +106,13 @@ impl World {
         for h in &happenings {
             let text = match h {
                 Happening::Hatched => format!("{name} hatched!"),
-                Happening::Grew(game::Stage::Adult) => match self.pet.form {
-                    Some(form) => format!("{name} grew up into a {} hamster!", serde_json::to_value(form)?.as_str().unwrap_or("")),
-                    None => format!("{name} grew up!"),
-                },
+                Happening::Grew(game::Stage::Adult) => {
+                    let form = match self.pet.secret_form {
+                        Some(form) => serde_json::to_value(form)?,
+                        None => serde_json::to_value(self.pet.form)?,
+                    };
+                    format!("{name} grew up into a {} hamster!", form.as_str().unwrap_or(""))
+                }
                 Happening::Grew(_) => format!("{name} grew up a little!"),
                 Happening::FellAsleep => format!("{name} fell asleep"),
                 Happening::WokeUp => format!("{name} woke up"),
@@ -149,7 +152,7 @@ impl World {
             .bind(self.pet_id)
             .execute(&mut *self.tx)
             .await?;
-        self.pet = self.pet.successor(egg_name, self.now);
+        self.pet = self.pet.successor(egg_name, self.now, rand::random());
         self.notify = NotifyState::default();
         self.pet_id = setup::lay_egg(&mut self.tx, self.household_id, &self.pet).await?;
         self.add_event(self.now, who, &format!("{who} found a little egg and named it {} 🥚", self.pet.name)).await
@@ -284,10 +287,9 @@ async fn merge_event(db: &mut PgConnection, pet_id: i64, now: DateTime<Utc>, who
     Ok(false)
 }
 
-/// The household's former pets, (id, pet, when it moved), first one first.
-pub async fn meadow(pool: &PgPool, household_id: i64) -> Result<Vec<(i64, Json<Pet>, DateTime<Utc>)>> {
-    let sql = "SELECT id, pet, moved_to_meadow_at FROM pets
-               WHERE household_id = $1 AND moved_to_meadow_at IS NOT NULL ORDER BY moved_to_meadow_at, id";
+/// All the household's pets, (id, pet, when it moved to the Meadow), first one first.
+pub async fn pets(pool: &PgPool, household_id: i64) -> Result<Vec<(i64, Json<Pet>, Option<DateTime<Utc>>)>> {
+    let sql = "SELECT id, pet, moved_to_meadow_at FROM pets WHERE household_id = $1 ORDER BY moved_to_meadow_at, id";
     Ok(sqlx::query_as(sql).bind(household_id).fetch_all(pool).await?)
 }
 

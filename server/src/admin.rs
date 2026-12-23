@@ -25,7 +25,7 @@ pub async fn new_household(name: &str, tz: &str) -> Result<()> {
 
     let code = codes::generate();
     let id = setup::insert_household(&mut tx, &name, &code, tz, &[]).await?;
-    setup::lay_egg(&mut tx, id, &Pet::new(Utc::now())).await?;
+    setup::lay_egg(&mut tx, id, &Pet::new(Utc::now(), rand::random())).await?;
     tx.commit().await?;
 
     let host = env_or("PUBLIC_URL", "https://hammi.thaudal.com");

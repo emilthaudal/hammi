@@ -1,4 +1,4 @@
-import type { ActionType, FoodId, FoundTreasure, GameId, GiftResult, Household, MeadowPet, PetEvent, PetView, Reaction } from "./types";
+import type { ActionType, FoodId, FoundTreasure, GameId, GiftResult, Household, MeadowPet, PetCard, PetEvent, PetView, Reaction } from "./types";
 
 export class UnauthorizedError extends Error {
   constructor() {
@@ -72,6 +72,9 @@ export const api = {
   /** Moves `pet` to the Meadow and starts a new egg. Throws ApiError with status 409 when someone else just did. */
   acceptEgg: (token: string, pet: number, name: string) =>
     request<PetView>("/api/egg", { method: "POST", token, body: { pet, name } }),
+
+  /** Everyone the household has raised, first one first. */
+  album: (token: string) => request<{ pets: PetCard[] }>("/api/album", { token }),
 
   meadow: (token: string) => request<{ pets: MeadowPet[] }>("/api/meadow", { token }),
 

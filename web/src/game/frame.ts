@@ -2,8 +2,8 @@
 export const W = 48;
 export const H = 32;
 
-/** 0 = unlit, 1 = mid grey, 2 = dark. */
-export type Shade = 0 | 1 | 2;
+/** 0 = unlit, 1 = mid grey, 2 = dark, and from 3 the tints of the fur colours. */
+export type Shade = number;
 
 export class Frame {
   readonly px: Uint8Array;
@@ -31,9 +31,9 @@ export class Frame {
 /** A small image; -1 marks a transparent pixel. */
 export type Bitmap = { w: number; h: number; data: Int8Array };
 
-const CHARS: Record<string, number> = { ".": -1, o: 0, "+": 1, "#": 2 };
+const CHARS: Record<string, number> = { ".": -1, o: 0, "+": 1, "#": 2, w: 3, y: 5 };
 
-/** Parses rows where `.` is transparent, `o` unlit (opaque), `+` mid and `#` dark. */
+/** Parses rows where `.` is transparent, `o` unlit (opaque), `+` mid, `#` dark, `w` white and `y` golden. */
 export function bitmap(rows: string[]): Bitmap {
   const w = rows[0].length;
   const data = new Int8Array(w * rows.length);
@@ -70,6 +70,6 @@ export function blit(f: Frame, b: Bitmap, x: number, y: number, flip = false, ro
   for (let j = b.h - rows; j < b.h; j++)
     for (let i = 0; i < b.w; i++) {
       const v = b.data[j * b.w + (flip ? b.w - 1 - i : i)];
-      if (v >= 0) f.set(x + i, y + j, v as Shade);
+      if (v >= 0) f.set(x + i, y + j, v);
     }
 }

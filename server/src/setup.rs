@@ -175,7 +175,7 @@ pub async fn first_household(pool: &PgPool, clock: &Clock) -> Result<()> {
     let household = insert_household(&mut tx, "Home", &code, tz, &special_days).await?;
 
     let Some(legacy) = legacy else {
-        lay_egg(&mut tx, household, &Pet::new(clock.now())).await?;
+        lay_egg(&mut tx, household, &Pet::new(clock.now(), rand::random())).await?;
         tx.commit().await?;
         tracing::info!("no pet yet, laid a new egg; {} special day(s)", special_days.len());
         return Ok(());

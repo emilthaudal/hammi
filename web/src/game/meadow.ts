@@ -49,14 +49,14 @@ export class MeadowScene {
   private still = reducedMotion();
 
   constructor(pets: MeadowPet[]) {
-    this.critters = pets.map(({ id, form }, i) => ({
-      id,
-      body: S.ADULTS[form ?? "snuggly"],
+    this.critters = pets.map((pet, i) => ({
+      id: pet.id,
+      body: S.adultBody(pet),
       row: (i + 1) % ROWS.length,
       x: -1,
       min: 0,
       max: 0,
-      dir: scatter(id) < 0.5 ? -1 : 1,
+      dir: scatter(pet.id) < 0.5 ? -1 : 1,
       doing: "pause",
       since: 0,
       until: 0,
@@ -216,7 +216,7 @@ export class MeadowScene {
     else if (chosen) {
       // A little arrow over the pet whose card is open.
       const ax = x + (c.dir < 0 ? w - 1 - c.body.face.cx : c.body.face.cx);
-      const ay = top - (this.hat ? 10 : 5) + (this.still ? 0 : Math.floor(t / 500) % 2);
+      const ay = top - (this.hat || c.body.cap ? 10 : 5) + (this.still ? 0 : Math.floor(t / 500) % 2);
       f.rect(ax - 2, ay, 5, 1, 2);
       f.rect(ax - 1, ay + 1, 3, 1, 2);
       f.set(ax, ay + 2, 2);

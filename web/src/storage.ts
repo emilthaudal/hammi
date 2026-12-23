@@ -22,6 +22,25 @@ export function saveSession(session: Session) {
   }
 }
 
+const FIRST_KEY = "hammi.first";
+
+/** Whether this device has already looked if the pet is the first of its form. */
+export function sawFirst(pet: number): boolean {
+  try {
+    return localStorage.getItem(FIRST_KEY) === String(pet);
+  } catch {
+    return true;
+  }
+}
+
+export function setSawFirst(pet: number) {
+  try {
+    localStorage.setItem(FIRST_KEY, String(pet));
+  } catch {
+    // Not kept, and `sawFirst` says yes then.
+  }
+}
+
 export function clearSession() {
   try {
     localStorage.removeItem(TOKEN_KEY);

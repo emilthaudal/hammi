@@ -9,7 +9,7 @@ const iconHelp = (petName: string): [IconId, string, string][] => [
   ["lights", "Lights", `Turn the lights off so a sleeping ${petName} rests even better.`],
   ["pet", "Cuddle", `Give ${petName} a cuddle.`],
   ["stats", "Stats", `See food, fun and rest as hearts, plus ${petName}'s age.`],
-  ["log", "Diary", `What everyone did with ${petName}, and the treasure box.`],
+  ["log", "Diary", `What everyone did with ${petName}, the treasure box and the album.`],
 ];
 
 /** A short, friendly guide, folded into small sections so it reads well on a phone. */
@@ -79,6 +79,19 @@ export function HowToPlay({ petName }: { petName: string }) {
           forever: never hungry, never sad. Your treasure box stays with you.
         </p>
         <p>Tap the flower in the top corner to visit the Meadow, give out cuddles and read old diaries.</p>
+      </details>
+
+      <details>
+        <summary>Forms, colours and the album</summary>
+        <p>
+          Every egg hatches with its own <strong>fur colour</strong>, and some are rare. When a hamster is four days old it grows
+          up into one of several <strong>forms</strong>. Which one depends on how you look after it, and they are all good. A few
+          are secret.
+        </p>
+        <p>
+          The <strong>album</strong>, in the diary, remembers everyone you've raised. The ones you haven't met yet leave a little
+          hint.
+        </p>
       </details>
 
       <details>

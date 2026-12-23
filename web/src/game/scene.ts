@@ -296,7 +296,7 @@ export class Scene {
     if (this.mode === "stats") return this.drawStats(f, p);
     if (this.mode === "picker") return this.drawPicker(f, t);
     if (this.mode === "game" && this.game) {
-      const body = p.stage === "egg" ? S.BODIES.baby : bodyFor(p);
+      const body = bodyFor(p);
       if (this.hint && t - this.gameStart > HINT_MS) this.setHint(null);
       const won = this.game.render(f, t, { pet: p, body, hat: hatFor(p) });
       if (won !== null) {
