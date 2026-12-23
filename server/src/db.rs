@@ -383,10 +383,9 @@ pub async fn rename_household(pool: &PgPool, id: i64, name: &str) -> Result<Hous
     Ok(sqlx::query_as(sql).bind(name).bind(id).fetch_one(pool).await?)
 }
 
-/// Some(()) if this is a household's start key.
-pub async fn start_key(pool: &PgPool, key: &str) -> Result<Option<()>> {
-    let found: Option<i64> = sqlx::query_scalar("SELECT id FROM households WHERE start_key = $1").bind(key).fetch_optional(pool).await?;
-    Ok(found.map(|_| ()))
+/// The id of the household with this start key.
+pub async fn household_by_start_key(pool: &PgPool, key: &str) -> Result<Option<i64>> {
+    Ok(sqlx::query_scalar("SELECT id FROM households WHERE start_key = $1").bind(key).fetch_optional(pool).await?)
 }
 
 /// Households that can be started in 24 hours with one key, and with all keys together.

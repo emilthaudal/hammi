@@ -21,11 +21,10 @@ export function Start({ startKey, loggedIn, onStart, onCancel }: Props) {
   const [busy, setBusy] = useState(false);
 
   const card = useRef<HTMLFormElement>(null);
-  useEffect(() => card.current!.focus({ preventScroll: true }), []);
-
   // Another link opened meanwhile takes this screen away, and then the answer no longer counts.
   const gone = useRef(false);
   useEffect(() => {
+    card.current!.focus({ preventScroll: true });
     gone.current = false;
     return () => {
       gone.current = true;

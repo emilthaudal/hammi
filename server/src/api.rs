@@ -308,7 +308,7 @@ async fn start(State(s): State<Shared>, headers: HeaderMap, Json(req): Json<Star
     let name = clean_name(&req.name, 24)?;
     let egg = clean_name(&req.egg, PET_NAME_MAX)?;
     let tz = req.tz.parse().unwrap_or(Tz::Europe__Copenhagen);
-    guarded(&s, &headers, db::start_key(&s.pool, key)).await?;
+    guarded(&s, &headers, db::household_by_start_key(&s.pool, key)).await?;
     match db::start_household(&s.pool, &s.clock, key, &req.token, &household, tz, egg).await? {
         Start::New(w) => sign_in(*w, req.token, &name).await,
         Start::Before(name) => Ok(Json(LoginRes { token: req.token, name })),
