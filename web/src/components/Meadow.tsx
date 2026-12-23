@@ -6,7 +6,7 @@ import { formOf } from "../game/looks";
 import { MeadowScene } from "../game/meadow";
 import { TREASURES } from "../game/treasures";
 import { DATES } from "../time";
-import type { MeadowPet, PetEvent, TreasureId } from "../types";
+import type { MeadowPet, PetCard, PetEvent, TreasureId } from "../types";
 import { PixelArt } from "./Icons";
 import { DiaryList } from "./LogPanel";
 import { DecorationHandle, MeadowLcd } from "./MeadowLcd";
@@ -19,7 +19,7 @@ type Props = {
   /** The pet that is out visiting. */
   away?: number;
   /** The one that lives at home. */
-  housemate?: number;
+  housemate?: Pick<PetCard, "id" | "name">;
   /** Lets this one live at home instead, or nobody. Returns what went wrong, if anything. */
   onHousemate: (id: number | null) => Promise<string | null>;
   onClose: () => void;
@@ -29,7 +29,8 @@ type Props = {
 const OFFLINE = "Couldn't reach the Meadow. Try again in a moment.";
 
 /** Where the household's former pets live. */
-export function Meadow({ token, petName, away, housemate, onHousemate, onClose, onUnauthorized }: Props) {
+export function Meadow({ token, petName, away, housemate: atHome, onHousemate, onClose, onUnauthorized }: Props) {
+  const housemate = atHome?.id;
   const [pets, setPets] = useState<MeadowPet[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [status, setStatus] = useState<string | null>("Walking over…");
@@ -54,19 +55,25 @@ export function Meadow({ token, petName, away, housemate, onHousemate, onClose, 
   );
   const { decorations, load, move, save } = useDecorations(token, scene, report);
   const pet = pets.find((p) => p.id === selected);
-  const atHome = pets.find((p) => p.id === housemate);
 
+  // Again when someone else lives at home, who may have been the growing pet until now.
   useEffect(() => {
+    let gone = false;
     api
       .meadow(token)
       .then((res) => {
+        if (gone) return;
         setPets(res.pets);
-        load(res.decorations);
+        // Later the treasures may be on the move.
+        if (!loaded) load(res.decorations);
         setLoaded(true);
         setStatus(null);
       })
-      .catch(report);
-  }, [token, load, report]);
+      .catch((e) => !gone && report(e));
+    return () => {
+      gone = true;
+    };
+  }, [token, load, report, housemate]);
 
   useEffect(() => {
     if (selected === null) return;

@@ -68,7 +68,7 @@ export function EggSheet({ petName, housemate, onAccept, onClose }: Props) {
 
   // Both steps are always there, in the same rows, so the sheet keeps its size and place.
   return (
-    <Sheet labelledBy={confirming ? "egg-confirm-title" : "egg-title"} className="dialog" onClose={onClose}>
+    <Sheet labelledBy={confirming ? "egg-confirm-title" : "egg-title"} className="dialog" locked={busy} onClose={onClose}>
       <form
         className="egg-sheet"
         onSubmit={(e: FormEvent) => {
@@ -115,7 +115,7 @@ export function EggSheet({ petName, housemate, onAccept, onClose }: Props) {
             Not yet
           </button>
         </div>
-        <div className="egg-step" inert={!confirming}>
+        <div className="egg-step" inert={!confirming || busy}>
           <div>
             <PixelArt rows={NEST_EGG_ROWS} />
             <h2 id="egg-confirm-title">

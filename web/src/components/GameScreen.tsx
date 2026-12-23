@@ -395,7 +395,7 @@ export function GameScreen({ session, onLogout }: Props) {
         token={session.token}
         petName={petName}
         away={pet?.visitor?.id}
-        housemate={pet?.housemate?.id}
+        housemate={pet?.housemate ?? undefined}
         onHousemate={changeHousemate}
         onClose={leaveMeadow}
         onUnauthorized={onLogout}
