@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
 use crate::codes::Address;
-use crate::db::{self, Decoration, Event, Guest, Household, Member, PushSub, Start, Treasure, World};
+use crate::db::{self, Decoration, Event, Guest, Household, Member, PushSub, Start, Treasure, Turn, World};
 use crate::friends::{self, Friends};
 use crate::game::{Action, ActionKind, Food, Form, Fur, Game, Mood, Pet, SecretForm, Stage};
 use crate::{gifts, push, Shared};
@@ -226,6 +226,23 @@ pub fn clean_name(what: &str, raw: &str, max: usize) -> ApiResult<String> {
     Ok(name.to_string())
 }
 
+/// Wait for the household's turn. Whatever locks something of a household needs one before it takes a connection.
+/// Only ever the turn of whoever is asking, also for something between two households: with two, each could wait for the other.
+async fn turn(s: &Shared, household_id: i64) -> ApiResult<Turn> {
+    s.turns.take(household_id).await.ok_or_else(|| {
+        let text = "That's a lot all at once! Try again in a moment.";
+        ApiError(StatusCode::TOO_MANY_REQUESTS, text.into())
+    })
+}
+
+/// The household's pet, once it is this request's turn.
+async fn open_world(s: &Shared, household_id: i64) -> ApiResult<World> {
+    let turn = turn(s, household_id).await?;
+    let mut w = World::open(&s.pool, &s.clock, household_id).await?;
+    w.turn = Some(turn);
+    Ok(w)
+}
+
 pub const HOUSEHOLD_NAME_MAX: usize = 32;
 const MEMBER_NAME_MAX: usize = 24;
 
@@ -277,6 +294,7 @@ async fn get_household(State(s): State<Shared>, who: Member) -> ApiResult<Json<H
 
 async fn rename_household(State(s): State<Shared>, who: Member, Json(req): Json<RenameReq>) -> ApiResult<Json<Household>> {
     let name = clean_name("name", &req.name, HOUSEHOLD_NAME_MAX)?;
+    let _turn = turn(&s, who.household_id).await?;
     Ok(Json(db::rename_household(&s.pool, who.household_id, &name).await?))
 }
 
@@ -296,7 +314,7 @@ async fn login(State(s): State<Shared>, headers: HeaderMap, Json(req): Json<Logi
     let household = enter(&s, &headers, &req.passcode).await?;
     let name = clean_name("name", &req.name, MEMBER_NAME_MAX)?;
     let token = hex::encode(rand::random::<[u8; 32]>());
-    let w = World::open(&s.pool, &s.clock, household.id).await?;
+    let w = open_world(&s, household.id).await?;
     sign_in(w, token, &name).await
 }
 
@@ -369,7 +387,7 @@ async fn start(State(s): State<Shared>, headers: HeaderMap, Json(req): Json<Star
 }
 
 async fn get_state(State(s): State<Shared>, who: Member) -> ApiResult<Json<PetView>> {
-    let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
+    let mut w = open_world(&s, who.household_id).await?;
     let state = view(&mut w, who.id).await?;
     w.commit().await?;
     Ok(Json(state))
@@ -418,7 +436,7 @@ async fn action(State(s): State<Shared>, who: Member, Json(req): Json<ActionReq>
             return Err(bad_request("that food doesn't go with that action"));
         }
     }
-    let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
+    let mut w = open_world(&s, who.household_id).await?;
     check_pet(&w, req.pet)?;
     if matches!(req.kind, ActionKind::Meal | ActionKind::Snack) {
         w.pet.ensure_favourite(rand::random::<f64>());
@@ -455,7 +473,7 @@ struct GiftReq {
 /// Older versions of the app send no body at all.
 async fn gift(State(s): State<Shared>, who: Member, req: Option<Json<GiftReq>>) -> ApiResult<Json<GiftRes>> {
     let Json(req) = req.unwrap_or_default();
-    let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
+    let mut w = open_world(&s, who.household_id).await?;
     check_pet(&w, req.pet)?;
     if w.pet.stage == Stage::Egg {
         return Err(conflict(format!("{} hasn't hatched yet", w.pet.name)));
@@ -474,7 +492,7 @@ async fn gift(State(s): State<Shared>, who: Member, req: Option<Json<GiftReq>>) 
 
 /// Open the present that a visitor left for the household.
 async fn open_present(State(s): State<Shared>, who: Member) -> ApiResult<Json<GiftRes>> {
-    let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
+    let mut w = open_world(&s, who.household_id).await?;
     let Some(visitor) = w.present_from().await? else {
         return Err(conflict("Someone already opened this one."));
     };
@@ -497,7 +515,7 @@ struct HugReq {
 
 /// Let the pet hug its visitor.
 async fn hug(State(s): State<Shared>, who: Member, Json(req): Json<HugReq>) -> ApiResult<Json<PetView>> {
-    let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
+    let mut w = open_world(&s, who.household_id).await?;
     check_pet(&w, Some(req.pet))?;
     if !w.hug(&who.name).await? {
         return Err(conflict("Your visitor just went home."));
@@ -527,7 +545,7 @@ struct EggReq {
 /// Accept the new egg: the pet moves to the Meadow and the egg takes its place.
 async fn accept_egg(State(s): State<Shared>, who: Member, Json(req): Json<EggReq>) -> ApiResult<Json<PetView>> {
     let name = clean_name("name", &req.name, PET_NAME_MAX)?;
-    let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
+    let mut w = open_world(&s, who.household_id).await?;
     check_pet(&w, Some(req.pet))?;
     if !w.pet.offers_egg(w.now) {
         return Err(conflict("There's no new egg yet."));
@@ -611,6 +629,7 @@ struct DecorateRes {
 /// Place, move or take back one of the household's treasures in the Meadow. The last one to move it wins.
 async fn decorate(State(s): State<Shared>, who: Member, Json(req): Json<DecorateReq>) -> ApiResult<Json<DecorateRes>> {
     let item = clean_text("treasure", &req.item)?;
+    let _turn = turn(&s, who.household_id).await?;
     match req.at {
         Some((x, y)) => {
             if !(0..=1000).contains(&x) || !(0..=1000).contains(&y) {
@@ -635,6 +654,7 @@ async fn meadow_diary(State(s): State<Shared>, who: Member, Path(id): Path<i64>)
 }
 
 async fn meadow_cuddle(State(s): State<Shared>, who: Member, Path(id): Path<i64>) -> ApiResult<Json<Diary>> {
+    let _turn = turn(&s, who.household_id).await?;
     let events = db::meadow_cuddle(&s.pool, &s.clock, &who, id).await?;
     let events = events.ok_or(ApiError(StatusCode::NOT_FOUND, "nobody like that in your Meadow".into()))?;
     Ok(Json(Diary { events }))
@@ -656,7 +676,7 @@ const PET_NAME_MAX: usize = 16;
 
 async fn rename(State(s): State<Shared>, who: Member, Json(req): Json<RenamePetReq>) -> ApiResult<Json<PetView>> {
     let name = clean_name("name", &req.name, PET_NAME_MAX)?;
-    let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
+    let mut w = open_world(&s, who.household_id).await?;
     check_pet(&w, req.pet)?;
     let old = std::mem::replace(&mut w.pet.name, name.clone());
     w.add_event(w.now, &who.name, &format!("{} renamed {old} to {name}", who.name)).await?;
@@ -718,6 +738,7 @@ async fn befriend(State(s): State<Shared>, headers: HeaderMap, who: Member, Json
     if id == who.household_id {
         return Err(bad_request("That's your own link."));
     }
+    let _turn = turn(&s, who.household_id).await?;
     let room = friends::accept_link(&s.pool, who.household_id, id, req.key.trim()).await?;
     friends_if(&s, &who, room.ok_or_else(dead_friend_link)?).await
 }
@@ -729,6 +750,7 @@ struct AskReq {
 
 /// Whether to ask the household that shared the start link to be friends. It can be answered once.
 async fn ask_friend(State(s): State<Shared>, who: Member, Json(req): Json<AskReq>) -> ApiResult<Json<Friends>> {
+    let _turn = turn(&s, who.household_id).await?;
     if !friends::answer_offer(&s.pool, who.household_id, req.yes).await? {
         return Err(conflict("That didn't work today. Try again another day."));
     }
@@ -743,7 +765,9 @@ struct AnswerReq {
 
 /// Answer someone who would like to be friends.
 async fn answer_friend(State(s): State<Shared>, who: Member, Json(req): Json<AnswerReq>) -> ApiResult<Json<Friends>> {
-    let room = friends::answer_request(&s.pool, who.household_id, clean_text("friend", &req.id)?, req.yes).await?;
+    let id = clean_text("friend", &req.id)?;
+    let _turn = turn(&s, who.household_id).await?;
+    let room = friends::answer_request(&s.pool, who.household_id, id, req.yes).await?;
     friends_if(&s, &who, room).await
 }
 
@@ -753,7 +777,9 @@ struct EndReq {
 }
 
 async fn end_friendship(State(s): State<Shared>, who: Member, Json(req): Json<EndReq>) -> ApiResult<Json<Friends>> {
-    friends::end(&s.pool, who.household_id, clean_text("friend", &req.id)?).await?;
+    let id = clean_text("friend", &req.id)?;
+    let _turn = turn(&s, who.household_id).await?;
+    friends::end(&s.pool, who.household_id, id).await?;
     get_friends(State(s), who).await
 }
 
@@ -788,6 +814,7 @@ async fn subscribe(State(s): State<Shared>, who: Member, Json(req): Json<Subscri
         return Err(bad_request("Hammi can't send notifications to this browser."));
     }
     let sub = PushSub { endpoint: req.endpoint, p256dh: req.keys.p256dh, auth: req.keys.auth };
+    let _turn = turn(&s, who.household_id).await?;
     db::upsert_push_sub(&s.pool, &who, &sub).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -798,6 +825,7 @@ struct UnsubscribeReq {
 }
 
 async fn unsubscribe(State(s): State<Shared>, who: Member, Json(req): Json<UnsubscribeReq>) -> ApiResult<StatusCode> {
+    let _turn = turn(&s, who.household_id).await?;
     db::delete_push_sub(&s.pool, who.household_id, &req.endpoint).await?;
     Ok(StatusCode::NO_CONTENT)
 }

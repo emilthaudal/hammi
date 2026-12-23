@@ -1,5 +1,9 @@
 //! Everything stored in Postgres. A pet is only ever changed through `World`, which holds a lock on its row.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration as StdDuration;
+
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use chrono_tz::Tz;
@@ -7,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::types::Json;
 use sqlx::{FromRow, PgConnection, PgExecutor, PgPool, Postgres, Row, Transaction};
+use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::time::timeout;
 
 use crate::game::{self, Ctx, Form, Fur, Happening, Pet, SecretForm, SpecialDay, Stage, Visit};
 use crate::notify::NotifyState;
@@ -102,6 +108,35 @@ pub struct Guest {
     pub patch: Option<Fur>,
 }
 
+/// Requests of one household that may be under way at once, and how long one may wait for the others: as long as Postgres
+/// lets it wait for the pet's lock, see `lock_timeout`. Each takes a few milliseconds, so a family never notices.
+const LINE: usize = 32;
+const TURN_PATIENCE: StdDuration = StdDuration::from_secs(10);
+
+/// One request at a time for each household. They would wait for each other in the database anyway, but there each of them
+/// holds on to a connection, and with a few connections taken nobody else gets one.
+#[derive(Default)]
+pub struct Turns(StdMutex<HashMap<i64, Arc<Mutex<()>>>>);
+
+pub type Turn = OwnedMutexGuard<()>;
+
+impl Turns {
+    /// Wait for the household's turn, before taking a connection. None when too many are waiting, or it takes too long.
+    pub async fn take(&self, household_id: i64) -> Option<Turn> {
+        let line = {
+            let mut lines = self.0.lock().unwrap();
+            // One reference is the map's own, and everyone in line has another.
+            lines.retain(|_, line| Arc::strong_count(line) > 1);
+            let line = lines.entry(household_id).or_default();
+            if Arc::strong_count(line) > LINE {
+                return None;
+            }
+            line.clone()
+        };
+        timeout(TURN_PATIENCE, line.lock_owned()).await.ok()
+    }
+}
+
 /// A household's pet, locked and brought up to `now`. Nothing is saved until `commit`.
 pub struct World {
     pub tx: Transaction<'static, Postgres>,
@@ -121,6 +156,8 @@ pub struct World {
     home: String,
     pub pet: Pet,
     pub notify: NotifyState,
+    /// Kept until the transaction above is over. The ticker and a household that is being started have none.
+    pub turn: Option<Turn>,
 }
 
 impl World {
@@ -173,6 +210,7 @@ impl World {
             home,
             pet,
             notify,
+            turn: None,
         };
         world.advance().await?;
         if row.try_get(1)? {
@@ -719,4 +757,36 @@ pub async fn push_subs(pool: &PgPool, household_id: i64) -> Result<Vec<PushSub>>
         .bind(household_id)
         .fetch_all(pool)
         .await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn turns_are_per_household_and_forgotten_afterwards() {
+        let turns = Arc::new(Turns::default());
+        let first = turns.take(1).await.unwrap();
+        assert!(turns.take(2).await.is_some(), "another household doesn't wait");
+
+        let mut line = tokio::task::JoinSet::new();
+        for _ in 1..LINE {
+            let turns = turns.clone();
+            line.spawn(async move { turns.take(1).await.is_some() });
+        }
+        tokio::task::yield_now().await;
+        let start = tokio::time::Instant::now();
+        assert!(turns.take(1).await.is_none());
+        assert!(start.elapsed() < TURN_PATIENCE / 2, "the line is full");
+        // They give up after a while. Those who gave up make room.
+        assert_eq!(line.join_all().await, [false; LINE - 1]);
+        assert!(start.elapsed() > TURN_PATIENCE / 2);
+        drop(first);
+        assert!(turns.take(1).await.is_some());
+
+        for id in 0..1000 {
+            turns.take(id).await.unwrap();
+        }
+        assert_eq!(turns.0.lock().unwrap().len(), 1, "only the last one is still there");
+    }
 }

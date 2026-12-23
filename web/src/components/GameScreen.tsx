@@ -87,7 +87,7 @@ export function GameScreen({ session, onLogout }: Props) {
   const fail = useCallback(
     (e: unknown) => {
       if (e instanceof UnauthorizedError) onLogout();
-      else setToast("Can't reach home right now. Try again in a moment.");
+      else setToast(refusal(e) ?? "Can't reach home right now. Try again in a moment.");
     },
     [onLogout],
   );

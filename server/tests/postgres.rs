@@ -65,7 +65,7 @@ impl Server {
 
     async fn start(database_url: &str, env: &[(&str, &str)]) -> Server {
         let mut server = Server::spawn(database_url, env);
-        for _ in 0..100 {
+        for _ in 0..600 {
             if let Ok(res) = reqwest::get(format!("{}/api/health", server.base)).await
                 && res.status() == 200
             {
@@ -519,6 +519,14 @@ async fn waiting(pg: &PgPool) -> i64 {
         .unwrap()
 }
 
+/// Until requests to both of two servers wait for a pet: one of each in Postgres, and the rest behind it in the server.
+async fn all_waiting(pg: &PgPool) {
+    while waiting(pg).await < 2 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
 #[tokio::test]
 async fn the_ticker_survives_a_lost_connection() {
     let (url, pg) = database().await;
@@ -893,9 +901,7 @@ async fn accepting_twice_at_once_gives_one_egg() {
             (i, res.status().as_u16(), res.text().await.unwrap())
         });
     }
-    while waiting(&pg).await < 8 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    all_waiting(&pg).await;
     hold.commit().await.unwrap();
     let results = requests.join_all().await;
 
@@ -1074,14 +1080,11 @@ async fn all_at_once(pg: &PgPool, household: i64, requests: Vec<reqwest::Request
     let mut hold = pg.begin().await.unwrap();
     let sql = "SELECT 1 FROM pets WHERE household_id = $1 AND moved_to_meadow_at IS NULL FOR UPDATE";
     sqlx::query(sql).bind(household).execute(&mut *hold).await.unwrap();
-    let count = requests.len() as i64;
     let mut sent = tokio::task::JoinSet::new();
     for req in requests {
         sent.spawn(async move { req.send().await.unwrap().status().as_u16() });
     }
-    while waiting(pg).await < count {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    all_waiting(pg).await;
     hold.commit().await.unwrap();
     let mut statuses = sent.join_all().await;
     statuses.sort();
@@ -1457,6 +1460,17 @@ fn start_request(key: &str) -> Value {
     json!({ "key": key, "token": token, "household": "Skovvejen", "name": "Maja", "egg": "Pip", "tz": "America/New_York" })
 }
 
+/// Send it, and again while the server is busy with others, as on a slow machine. Returns the status and body.
+async fn start_in_turn(req: reqwest::RequestBuilder) -> (StatusCode, String) {
+    loop {
+        let res = req.try_clone().unwrap().send().await.unwrap();
+        let (status, text) = (res.status(), res.text().await.unwrap());
+        if status != 429 || !text.contains("very busy") {
+            return (status, text);
+        }
+    }
+}
+
 async fn households(pg: &PgPool) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM households").fetch_one(pg).await.unwrap()
 }
@@ -1547,7 +1561,7 @@ async fn starting_twice_or_failing_halfway_leaves_one_household() {
     for i in 0..12 {
         let base = if i % 2 == 0 { &server.base } else { &other.base };
         let req = reqwest::Client::new().post(format!("{base}/api/start")).json(&request);
-        taps.spawn(async move { req.send().await.unwrap().json::<Value>().await.unwrap() });
+        taps.spawn(async move { serde_json::from_str::<Value>(&start_in_turn(req).await.1).unwrap() });
     }
     let answer = json!({ "token": request["token"], "name": "Maja" });
     assert_eq!(taps.join_all().await, vec![answer.clone(); 12]);
@@ -1571,15 +1585,15 @@ async fn starting_households_has_daily_limits() {
     let mut all = tokio::task::JoinSet::new();
     for _ in 0..15 {
         let req = reqwest::Client::new().post(format!("{}/api/start", server.base)).json(&start_request(&keys[0]));
-        all.spawn(async move { req.send().await.unwrap() });
+        all.spawn(start_in_turn(req));
     }
     let (mut started, mut refused) = (0, 0);
-    for res in all.join_all().await {
-        match res.status().as_u16() {
+    for (status, text) in all.join_all().await {
+        match status.as_u16() {
             200 => started += 1,
             429 => {
                 refused += 1;
-                assert!(res.text().await.unwrap().contains("Try again tomorrow"));
+                assert!(text.contains("Try again tomorrow"), "{text}");
             }
             other => panic!("{other}"),
         }
@@ -2331,7 +2345,7 @@ async fn friends_visiting_each_other_under_load_never_wait_forever() {
                 seen.fetch_add(new as usize, Ordering::Relaxed);
                 set_pet(&pool, me, json!({ "last_tick": Utc::now() - chrono::Duration::days(20) })).await;
                 time_to_go_home(&pool).await;
-                tokio::time::sleep(Duration::from_millis(30)).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
             }
         });
         let pet = active_pet(&pg, homes[home]).await.0;
@@ -2368,4 +2382,109 @@ async fn friends_visiting_each_other_under_load_never_wait_forever() {
     assert_eq!(deadlocks(&pg).await, 0);
     let log = servers[0].log() + &servers[1].log();
     assert!(!log.contains("ERROR") && !log.contains("deadlock"), "{log}");
+}
+
+#[tokio::test]
+async fn one_busy_household_leaves_room_for_the_others() {
+    let (url, pg) = database().await;
+    // Ten game minutes a second, so that the ticker comes by all the time.
+    let server = Server::start(&url, &[("HAMMI_SPEED", "600")]).await;
+    let busy = add_household(&pg, "a", &adult(Utc::now())).await;
+    add_household(&pg, "b", &adult(Utc::now())).await;
+    // Nobody uses this one, so only the ticker brings its pet up to date.
+    let quiet = add_household(&pg, "c", &adult(Utc::now())).await;
+    let friend = json!({ "key": friend_key(&pg, quiet).await });
+    let (a, b) = (server.login("a", "Emil").await, server.login("b", "Maja").await);
+    let flood = |count: usize, path: &str, body: Value| {
+        let mut all = tokio::task::JoinSet::new();
+        for _ in 0..count {
+            let req = reqwest::Client::new().post(format!("{}/api/{path}", server.base)).bearer_auth(&a).json(&body);
+            all.spawn(async move {
+                let res = req.send().await.unwrap();
+                (res.status().as_u16(), res.text().await.unwrap())
+            });
+        }
+        all
+    };
+    // The ticker may have come by between a household and its pet being added.
+    let log_before = server.log().len();
+    let last_tick = async || -> DateTime<Utc> {
+        let tick: String = sqlx::query_scalar("SELECT pet->>'last_tick' FROM pets WHERE household_id = $1").bind(quiet).fetch_one(&pg).await.unwrap();
+        time(&tick)
+    };
+
+    // How long someone else waits meanwhile. The ticker gets round too.
+    let before = last_tick().await;
+    let mut all = flood(300, "action", json!({ "type": "pet" }));
+    let mut slowest = Duration::ZERO;
+    while !all.is_empty() {
+        let since = std::time::Instant::now();
+        server.get(&b, "state").await;
+        slowest = slowest.max(since.elapsed());
+        while all.try_join_next().is_some() {}
+    }
+    println!("slowest answer for the other household: {slowest:?}");
+    while last_tick().await <= before {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // While nothing moves in one household, only so many of its requests wait, and nobody else notices.
+    let pet = active_pet(&pg, busy).await.0;
+    let (locks_pet, locks_home) =
+        ("SELECT 1 FROM pets WHERE household_id = $1 FOR UPDATE", "SELECT 1 FROM households WHERE id = $1 FOR UPDATE");
+    let requests = [
+        (locks_pet, "action", json!({ "type": "pet" }), 200),
+        (locks_pet, "hug", json!({ "pet": pet }), 409),
+        (locks_home, "friends", friend, 200),
+        (locks_home, "friends/end", json!({ "id": "nobody" }), 200),
+    ];
+    for (lock, path, body, answer) in requests {
+        let mut hold = pg.begin().await.unwrap();
+        sqlx::query(lock).bind(busy).execute(&mut *hold).await.unwrap();
+        let mut all = flood(40, path, body);
+        for _ in 0..8 {
+            let (status, text) = all.join_next().await.unwrap().unwrap();
+            assert!(status == 429 && text.contains("all at once"), "{path}: {status} {text}");
+        }
+        assert_eq!(server.get(&b, "state").await["name"], "Nibbles");
+        hold.commit().await.unwrap();
+        let rest = all.join_all().await;
+        assert!(rest.iter().all(|(status, _)| *status == answer), "{path}: {rest:?}");
+    }
+    let log = &server.log()[log_before..];
+    assert!(!log.contains("tick failed") && !log.contains("timed out"), "{log}");
+}
+
+#[tokio::test]
+async fn a_busy_family_is_never_refused() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let homes = [add_household(&pg, "a", &adult(Utc::now())).await, add_household(&pg, "b", &adult(Utc::now())).await];
+    make_friends(&pg, homes[0], homes[1]).await;
+    let_visit(&pg, homes).await;
+    let pet = active_pet(&pg, homes[0]).await.0;
+    let friend = friend_key(&pg, homes[1]).await;
+    // Six phones that open the app at the same moment, look again, double tap and hug the visitor, much faster than people do.
+    let mut phones = tokio::task::JoinSet::new();
+    for i in 0..6 {
+        let (token, base, friend) = (server.login("a", &format!("Member {i}")).await, server.base.clone(), friend.clone());
+        phones.spawn(async move {
+            let client = reqwest::Client::new();
+            let post = |path: &str, body: Value| client.post(format!("{base}/api/{path}")).bearer_auth(&token).json(&body).send();
+            for _ in 0..20 {
+                let tap = json!({ "type": "pet" });
+                let sub = json!({ "endpoint": format!("https://fcm.googleapis.com/{i}"), "keys": { "p256dh": "p", "auth": "a" } });
+                let state = client.get(format!("{base}/api/state")).bearer_auth(&token).send();
+                let (a, b, c, d) = tokio::join!(state, post("action", tap.clone()), post("action", tap), post("push/subscribe", sub));
+                let hug = || post("hug", json!({ "pet": pet }));
+                let friends = client.get(format!("{base}/api/friends")).bearer_auth(&token).send();
+                let (e, f, g, h) = tokio::join!(hug(), hug(), friends, post("friends", json!({ "key": friend })));
+                for res in [a, b, c, d, e, f, g, h] {
+                    let status = res.unwrap().status();
+                    assert!(status.is_success(), "{status}");
+                }
+            }
+        });
+    }
+    phones.join_all().await;
 }

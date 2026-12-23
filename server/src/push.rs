@@ -13,8 +13,8 @@ use web_push::{
 use crate::db::PushSub;
 use crate::notify::Note;
 
-/// The push services of Apple, Google, Mozilla and Microsoft.
-pub const HOSTS: &str = "push.apple.com fcm.googleapis.com push.services.mozilla.com notify.windows.com";
+/// The push services of Apple, Google, Mozilla and Microsoft. jmt17.google.com is for Chrome's beta, dev and canary.
+pub const HOSTS: &str = "push.apple.com fcm.googleapis.com jmt17.google.com push.services.mozilla.com notify.windows.com";
 
 /// Whether this is an https address at one of `hosts` or below it. Without this, anyone logged in could make the server
 /// send requests to any address.
@@ -94,6 +94,7 @@ mod tests {
         for good in [
             "https://web.push.apple.com/QGuQyavXutnMH",
             "https://fcm.googleapis.com/fcm/send/c1KrmpTuRm:APA91bHd-_x",
+            "https://jmt17.google.com/fcm/send/c1KrmpTuRm:APA91bHd-_x",
             "https://updates.push.services.mozilla.com/wpush/v2/gAAAAA",
             "https://wns2-par02p.notify.windows.com/w/?token=BQYAAAD%2fabc%3d%3d",
         ] {
@@ -103,7 +104,7 @@ mod tests {
             "http://fcm.googleapis.com/x", "https://evilpush.apple.com/x", "https://push.apple.com.evil.example/x",
             "https://fcm.googleapis.com@evil.example/x", "https://me@fcm.googleapis.com/x", "https://fcm.googleapis.com:8443/x",
             "https://evil.example\\@fcm.googleapis.com/x", "https://fcm.googleapis.com\\.evil.example/x", "https://fcm.googleapis.com./x",
-            "https://googleapis.com/x", "https://127.0.0.1/x", "https://evil.example/fcm.googleapis.com", "fcm.googleapis.com", "",
+            "https://googleapis.com/x", "https://google.com/x", "https://evil-jmt17.google.com/x", "https://127.0.0.1/x", "https://evil.example/fcm.googleapis.com", "fcm.googleapis.com", "",
         ] {
             assert!(!known_service(bad, HOSTS), "{bad}");
         }

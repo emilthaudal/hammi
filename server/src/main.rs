@@ -50,6 +50,7 @@ pub struct AppState {
     pub guesses: Guesses,
     /// Held by whoever is starting a household.
     pub starting: tokio::sync::Mutex<()>,
+    pub turns: db::Turns,
     pub push_hosts: String,
 }
 
@@ -106,6 +107,7 @@ async fn serve() -> Result<()> {
         pusher,
         guesses: Guesses::new(Instant::now()),
         starting: Default::default(),
+        turns: Default::default(),
         push_hosts: env_or("PUSH_HOSTS", push::HOSTS),
     });
     tokio::spawn(ticker(state.clone()));
