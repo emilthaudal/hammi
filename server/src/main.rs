@@ -82,7 +82,8 @@ async fn serve() -> Result<()> {
 
     let database_url = std::env::var("DATABASE_URL").context("DATABASE_URL must be set")?;
     let pool = connect(&database_url).await.context("connecting to Postgres")?;
-    sqlx::migrate!().run(&pool).await?;
+    // A newer release may have run migrations this one doesn't know. Without this, rolling back to this one can't start.
+    sqlx::migrate!().set_ignore_missing(true).run(&pool).await?;
     setup::first_household(&pool, &clock).await.context("first setup failed, nothing was saved")?;
 
     let pusher = match (std::env::var("VAPID_PRIVATE_KEY"), std::env::var("VAPID_PUBLIC_KEY")) {
