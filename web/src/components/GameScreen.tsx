@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, ApiError, UnauthorizedError } from "../api";
+import { flushSync } from "react-dom";
+import { api, ApiError, refusal, UnauthorizedError } from "../api";
 import { GAMES } from "../game/games/common";
 import { Scene } from "../game/scene";
 import { treasureName, withArticle } from "../game/treasures";
@@ -7,16 +8,19 @@ import type { Session } from "../storage";
 import { needsOf } from "../needs";
 import { timeAgo } from "../time";
 import type { ActionType, FoodId, GameId, PetView, TreasureId } from "../types";
+import { NEST_EGG_ROWS } from "../game/sprites";
 import { Device, ICONS, type ButtonId } from "./Device";
-import { GearIcon } from "./Icons";
+import { EggSheet } from "./EggSheet";
+import { GearIcon, PixelArt, PixelIcon } from "./Icons";
 import { LogPanel } from "./LogPanel";
+import { Meadow } from "./Meadow";
 import { Settings } from "./Settings";
 import { TreasureBox } from "./TreasureBox";
 
 const POLL_MS = 5000;
 // The treasure appears on the LCD after the lid pops; the message follows it.
 const GIFT_MESSAGE_DELAY_MS = 1400;
-const GIFT_MESSAGE_MS = 12_000;
+const NEWS_MS = 12_000;
 
 const KEYS: Record<string, ButtonId> = {
   ArrowLeft: "A",
@@ -45,10 +49,17 @@ export function GameScreen({ session, onLogout }: Props) {
   const [selected, setSelected] = useState(-1);
   const [panel, setPanel] = useState<Panel>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [showEgg, setShowEgg] = useState(false);
+  const [inMeadow, setInMeadow] = useState(false);
+  /** The name of a pet that just moved to the Meadow. */
+  const [moved, setMoved] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [gift, setGift] = useState<{ item: TreasureId; isNew: boolean } | null>(null);
   const [hint, setHint] = useState<GameId | null>(null);
   const busy = useRef(false);
+  const latestPet = useRef<PetView | null>(null);
+  const meadowButton = useRef<HTMLButtonElement>(null);
+  const petName = pet?.name ?? "Hammi";
 
   useEffect(() => {
     scene.onHint = setHint;
@@ -60,13 +71,22 @@ export function GameScreen({ session, onLogout }: Props) {
   const fail = useCallback(
     (e: unknown) => {
       if (e instanceof UnauthorizedError) onLogout();
-      else setToast("Hammi can't reach home right now. Try again in a moment.");
+      else setToast("Can't reach home right now. Try again in a moment.");
     },
     [onLogout],
   );
 
   const update = useCallback(
     (state: PetView) => {
+      const last = latestPet.current;
+      // An answer from before the pet moved to the Meadow, arriving late.
+      if (last && state.id < last.id) return;
+      if (last && state.id > last.id) {
+        setMoved(last.name);
+        setShowEgg(false);
+        setGift(null);
+      }
+      latestPet.current = state;
       scene.setPet(state);
       setPet(state);
     },
@@ -98,45 +118,73 @@ export function GameScreen({ session, onLogout }: Props) {
   }, [refresh]);
 
   useEffect(() => {
-    if (!gift) return;
-    const id = setTimeout(() => setGift(null), GIFT_MESSAGE_MS);
+    if (!gift && !moved) return;
+    const id = setTimeout(() => {
+      setGift(null);
+      setMoved(null);
+    }, NEWS_MS);
     return () => clearTimeout(id);
-  }, [gift]);
+  }, [gift, moved]);
 
   const act = useCallback(
-    async (type: ActionType, extra?: { won: number; game: GameId } | { food: FoodId }) => {
+    async (petId: number, type: ActionType, extra?: { won: number; game: GameId } | { food: FoodId }) => {
       if (busy.current) return;
       busy.current = true;
       try {
-        const res = await api.action(session.token, type, extra);
+        const res = await api.action(session.token, petId, type, extra);
+        if (latestPet.current && res.state.id < latestPet.current.id) return;
         scene.applyAction(res.state, res.reaction, type, extra && "food" in extra ? extra.food : undefined);
-        setPet(res.state);
+        update(res.state);
         setToast(null);
       } catch (e) {
-        fail(e);
+        if (e instanceof ApiError && e.status === 409) {
+          await refresh();
+          setToast(e.message);
+        } else fail(e);
       } finally {
         busy.current = false;
       }
     },
-    [scene, session.token, fail],
+    [scene, session.token, fail, update, refresh],
   );
 
-  const claimGift = useCallback(async () => {
+  const claimGift = useCallback(async (petId: number) => {
     if (busy.current) return;
     busy.current = true;
     try {
-      const res = await api.gift(session.token);
+      const res = await api.gift(session.token, petId);
+      if (latestPet.current && res.state.id < latestPet.current.id) return;
       scene.applyGift(res.state, res.item, res.isNew);
-      setPet(res.state);
+      update(res.state);
       setToast(null);
-      setTimeout(() => setGift({ item: res.item, isNew: res.isNew }), GIFT_MESSAGE_DELAY_MS);
+      setTimeout(() => {
+        if (latestPet.current?.id === res.state.id) setGift({ item: res.item, isNew: res.isNew });
+      }, GIFT_MESSAGE_DELAY_MS);
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) refresh();
       else fail(e);
     } finally {
       busy.current = false;
     }
-  }, [scene, session.token, fail, refresh]);
+  }, [scene, session.token, fail, update, refresh]);
+
+  const acceptEgg = async (petId: number, name: string): Promise<string | null> => {
+    try {
+      update(await api.acceptEgg(session.token, petId, name));
+    } catch (e) {
+      if (e instanceof UnauthorizedError) onLogout();
+      else if (e instanceof ApiError && e.status === 409) {
+        setShowEgg(false);
+        await refresh();
+        setToast(e.message);
+      } else {
+        // The answer can get lost after the pet moved. Then the new state brings the farewell and closes the sheet.
+        await api.state(session.token).then(update, () => undefined);
+        if (latestPet.current?.id === petId) return refusal(e) ?? "Couldn't start the egg. Try again in a moment.";
+      }
+    }
+    return null;
+  };
 
   const activate = (i: number) => {
     setSelected(i);
@@ -145,16 +193,16 @@ export function GameScreen({ session, onLogout }: Props) {
     if (id === "stats") return scene.setMode(scene.mode === "stats" ? "idle" : "stats");
     if (id === "log") return setPanel((p) => (p === "log" ? null : "log"));
     scene.setMode("idle");
+    if (!pet) return;
     if (id === "play") {
-      if (!pet) return;
       if (pet.stage === "egg") return scene.react("egg");
       if (pet.asleep) return scene.react("asleep");
-      return scene.openPicker((won, game) => act("play", { won, game }));
+      return scene.openPicker((won, game) => act(pet.id, "play", { won, game }));
     }
     // An egg or a sleeping Hammi can't eat; send it as before so Hammi reacts.
-    if ((id === "meal" || id === "snack") && pet && pet.stage !== "egg" && !pet.asleep)
-      return scene.openFoodPicker(id, (food) => act(id, { food }));
-    act(id);
+    if ((id === "meal" || id === "snack") && pet.stage !== "egg" && !pet.asleep)
+      return scene.openFoodPicker(id, (food) => act(pet.id, id, { food }));
+    act(pet.id, id);
   };
 
   const press = (b: ButtonId, down: boolean) => {
@@ -176,8 +224,9 @@ export function GameScreen({ session, onLogout }: Props) {
     if (scene.mode === "picker" || scene.mode === "game") return scene.touch(fx, fy, down);
     if (!down) return;
     if (scene.mode === "stats") return scene.nextStatsPage(false) || scene.setMode("idle");
-    if (scene.hitsPresent(fx, fy)) return claimGift();
-    if (pet) act("pet");
+    if (pet && scene.hitsPresent(fx, fy)) return claimGift(pet.id);
+    if (scene.hitsEgg(fx, fy)) return setShowEgg(true);
+    if (pet) act(pet.id, "pet");
   };
 
   // Arrow keys, space and escape work as the buttons on a keyboard.
@@ -187,7 +236,7 @@ export function GameScreen({ session, onLogout }: Props) {
     const handle = (down: boolean) => (e: KeyboardEvent) => {
       const button = KEYS[e.key];
       const target = e.target as HTMLElement | null;
-      if (!button || document.querySelector("dialog[open]") || target?.closest("input, textarea, button")) return;
+      if (!button || inMeadow || document.querySelector("dialog[open]") || target?.closest("input, textarea, button")) return;
       if (down && e.repeat) return e.preventDefault();
       e.preventDefault();
       pressRef.current(button, down);
@@ -200,22 +249,35 @@ export function GameScreen({ session, onLogout }: Props) {
       window.removeEventListener("keydown", onDown);
       window.removeEventListener("keyup", onUp);
     };
+  }, [inMeadow]);
+
+  const leaveMeadow = useCallback(() => {
+    flushSync(() => setInMeadow(false));
+    meadowButton.current?.focus();
   }, []);
+  const closeEgg = useCallback(() => setShowEgg(false), []);
 
   const latest = pet?.events[0];
   const wished = pet?.wish && !pet.asleep ? ICONS.findIndex((i) => i.id === pet.wish) : -1;
   const needs = needsOf(pet);
   const needDots = ICONS.map(({ id }) => {
-    if (id === "meal" && needs.hungry) return "Hammi is hungry";
-    if (id === "play" && needs.bored) return "Hammi is bored";
-    // Cleaning works while Hammi sleeps, so this dot stays.
+    if (id === "meal" && needs.hungry) return `${petName} is hungry`;
+    if (id === "play" && needs.bored) return `${petName} is bored`;
+    // Cleaning works while the pet sleeps, so this dot stays.
     if (id === "clean" && pet && pet.stage !== "egg" && pet.poops > 0) return "the cage needs a tidy";
     return null;
   });
 
+  if (inMeadow)
+    return <Meadow token={session.token} petName={petName} onClose={leaveMeadow} onUnauthorized={onLogout} />;
+
   return (
     <main className="game">
-      <button type="button" className="gear" aria-label="Settings" onClick={() => setShowSettings(true)}>
+      <button type="button" ref={meadowButton} className="corner to-meadow" onClick={() => setInMeadow(true)}>
+        <PixelIcon id="meadow" />
+        <span>Meadow</span>
+      </button>
+      <button type="button" className="corner gear" aria-label="Settings" onClick={() => setShowSettings(true)}>
         <GearIcon />
       </button>
       {pet?.celebration && (
@@ -225,6 +287,7 @@ export function GameScreen({ session, onLogout }: Props) {
       )}
       <Device
         scene={scene}
+        petName={petName}
         selected={selected}
         disabled={disabledFor(pet)}
         wished={wished}
@@ -237,12 +300,20 @@ export function GameScreen({ session, onLogout }: Props) {
         {hint && (
           <p className="hint">
             <strong>{GAMES.find((g) => g.id === hint)?.title}</strong>{" "}
-            {GAMES.find((g) => g.id === hint)?.howTo}
+            {GAMES.find((g) => g.id === hint)?.howTo(petName)}
+          </p>
+        )}
+        {moved && (
+          <p className="gift-result">
+            {moved} is on the way to the Meadow.{" "}
+            <button type="button" className="link inline" onClick={() => setInMeadow(true)}>
+              Visit
+            </button>
           </p>
         )}
         {gift ? (
           <p className="gift-result">
-            Hammi found you {withArticle(treasureName(gift.item))}!{gift.isNew && <span className="new">New!</span>}{" "}
+            {petName} found you {withArticle(treasureName(gift.item))}!{gift.isNew && <span className="new">New!</span>}{" "}
             <button type="button" className="link inline" onClick={() => setPanel("treasures")}>
               See treasure box
             </button>
@@ -250,9 +321,9 @@ export function GameScreen({ session, onLogout }: Props) {
         ) : (
           pet?.giftAvailable &&
           pet.stage !== "egg" && (
-            <button type="button" className="gift-button" onClick={claimGift}>
+            <button type="button" className="gift-button" onClick={() => claimGift(pet.id)}>
               <span className="badge" aria-hidden="true" />
-              A gift from Hammi! Open it
+              A gift from {petName}! Open it
             </button>
           )
         )}
@@ -266,17 +337,25 @@ export function GameScreen({ session, onLogout }: Props) {
               " "
             ))}
         </p>
+        {pet?.eggOffered && (
+          <button type="button" className="egg-line" onClick={() => setShowEgg(true)}>
+            <PixelArt rows={NEST_EGG_ROWS} />A new egg is here, whenever you like
+          </button>
+        )}
       </div>
       {panel === "log" && pet && (
-        <LogPanel events={pet.events} onClose={() => setPanel(null)} onTreasures={() => setPanel("treasures")} />
+        <LogPanel petName={petName} events={pet.events} onClose={() => setPanel(null)} onTreasures={() => setPanel("treasures")} />
       )}
       {panel === "treasures" && (
-        <TreasureBox token={session.token} onClose={() => setPanel(null)} onUnauthorized={onLogout} />
+        <TreasureBox token={session.token} petName={petName} onClose={() => setPanel(null)} onUnauthorized={onLogout} />
+      )}
+      {showEgg && pet?.eggOffered && (
+        <EggSheet petName={petName} onAccept={(name) => acceptEgg(pet.id, name)} onClose={closeEgg} />
       )}
       {showSettings && (
         <Settings
           session={session}
-          petName={pet?.name ?? "Hammi"}
+          pet={pet}
           onRenamed={update}
           onLogout={onLogout}
           onClose={() => setShowSettings(false)}

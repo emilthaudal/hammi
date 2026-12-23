@@ -5,11 +5,12 @@ import type { Scene } from "../game/scene";
 
 type Props = {
   scene: Scene;
+  petName?: string;
   /** Called when the screen is pressed (`down`) or released, at fractions of its size. */
   onTouch?: (fx: number, fy: number, down: boolean) => void;
 };
 
-export function Lcd({ scene, onTouch }: Props) {
+export function Lcd({ scene, petName = "Hammi", onTouch }: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
@@ -63,7 +64,7 @@ export function Lcd({ scene, onTouch }: Props) {
       <canvas
         ref={canvasRef}
         role="img"
-        aria-label="Hammi's screen"
+        aria-label={`${petName}'s screen`}
         onPointerDown={(e) => {
           if (!onTouch) return;
           e.currentTarget.setPointerCapture(e.pointerId);

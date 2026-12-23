@@ -39,7 +39,7 @@ export function SwitchHousehold({ session, invite, onStay, onSwitch, onLogout }:
         {homes ? (
           <>
             <p>
-              You're looking after Hammi at {homes.current.name} now. This device can be in one household at a time.
+              You're looking after a hamster at {homes.current.name} now. This device can be in one household at a time.
             </p>
             <p>
               Nothing is lost if you move. To come back, use the code <span className="code">{homes.current.code}</span>

@@ -10,13 +10,14 @@ import { Sheet } from "./Sheet";
 
 type Props = {
   session: Session;
-  petName: string;
+  pet: PetView | null;
   onRenamed: (pet: PetView) => void;
   onLogout: () => void;
   onClose: () => void;
 };
 
-export function Settings({ session, petName, onRenamed, onLogout, onClose }: Props) {
+export function Settings({ session, pet, onRenamed, onLogout, onClose }: Props) {
+  const petName = pet?.name ?? "Hammi";
   const [household, setHousehold] = useState<Household | null>(null);
   const [householdError, setHouseholdError] = useState(false);
   const [push, setPush] = useState<PushStatus | "loading">("loading");
@@ -60,13 +61,16 @@ export function Settings({ session, petName, onRenamed, onLogout, onClose }: Pro
           </button>
         </header>
 
-        <NameField
-          label="Hamster's name"
-          value={petName}
-          maxLength={16}
-          onSave={async (name) => onRenamed(await api.rename(session.token, name))}
-          onLogout={onLogout}
-        />
+        {pet && (
+          <NameField
+            key={pet.id}
+            label="Hamster's name"
+            value={pet.name}
+            maxLength={16}
+            onSave={async (name) => onRenamed(await api.rename(session.token, pet.id, name))}
+            onLogout={onLogout}
+          />
+        )}
 
         {household && (
           <>
@@ -101,12 +105,12 @@ export function Settings({ session, petName, onRenamed, onLogout, onClose }: Pro
                 {push === "on" ? "Turn off notifications" : "Turn on notifications"}
               </button>
             )}
-            {push === "on" && <p className="muted small">Hammi will send a gentle nudge now and then.</p>}
+            {push === "on" && <p className="muted small">{petName} will send a gentle nudge now and then.</p>}
             {pushError && <p className="muted small">{pushError}</p>}
           </div>
         )}
 
-        <HowToPlay />
+        <HowToPlay petName={petName} />
 
         <div className="field">
           <label>Signed in as {session.name}</label>

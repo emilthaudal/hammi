@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use sqlx::PgPool;
 
+use crate::game::Pet;
 use crate::{api, codes, env_or, setup};
 
 async fn pool() -> Result<PgPool> {
@@ -24,7 +25,7 @@ pub async fn new_household(name: &str, tz: &str) -> Result<()> {
 
     let code = codes::generate();
     let id = setup::insert_household(&mut tx, &name, &code, tz, &[]).await?;
-    setup::lay_egg(&mut tx, id, Utc::now()).await?;
+    setup::lay_egg(&mut tx, id, &Pet::new(Utc::now())).await?;
     tx.commit().await?;
 
     print_invite(id, &name, &code);

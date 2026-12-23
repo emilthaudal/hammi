@@ -6,6 +6,7 @@ import type { Household, PetView } from "../types";
 import { Lcd } from "./Lcd";
 
 const DEMO: PetView = {
+  id: 0,
   name: "Hammi",
   stage: "baby",
   form: null,
@@ -25,6 +26,7 @@ const DEMO: PetView = {
   celebration: null,
   giftAvailable: false,
   favouriteFood: null,
+  eggOffered: false,
 };
 
 type Props = {

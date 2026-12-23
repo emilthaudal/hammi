@@ -19,6 +19,8 @@ const FAVOURITE_BONUS_FUN: f64 = 8.0;
 const WISH_CHANCE_PER_MINUTE: f64 = 1.0 / 240.0;
 const WISH_LASTS: Duration = Duration::hours(2);
 const WISH_BONUS_FUN: f64 = 15.0;
+/// From this age on the household may start a new egg.
+const NEW_EGG_AFTER: Duration = Duration::days(14);
 /// How long a woken-up Hammi stays awake with nobody doing anything, by lights on / off.
 const DOZE_OFF_LIGHTS_ON: Duration = Duration::minutes(10);
 const DOZE_OFF_LIGHTS_OFF: Duration = Duration::minutes(5);
@@ -177,6 +179,7 @@ pub enum Happening {
     Wished(ActionKind),
     Birthday(u32),
     SpecialDay(String),
+    NewEgg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -340,6 +343,17 @@ impl Pet {
         found
     }
 
+    /// An adult that has been around for two weeks may move to the Meadow and make room for a new egg.
+    pub fn offers_egg(&self, at: DateTime<Utc>) -> bool {
+        self.stage == Stage::Adult && self.hatched_at.is_some_and(|h| at - h >= NEW_EGG_AFTER)
+    }
+
+    /// The egg that takes this pet's place, found by whoever accepted it.
+    pub fn successor(&self, name: String, now: DateTime<Utc>) -> Pet {
+        // This pet already marked today's special day, if there is one.
+        Pet { name, egg_found_at: Some(now), last_local_date: self.last_local_date, ..Pet::new(now) }
+    }
+
     /// What Hammi is celebrating today, if anything: (kind, text) with kind "special" or "birthday".
     pub fn celebration(&self, now: DateTime<Utc>, tz: Tz, special_days: &[SpecialDay]) -> Option<(&'static str, String)> {
         if let Some(day) = SpecialDay::on(special_days, now.with_timezone(&tz).date_naive()) {
@@ -469,6 +483,10 @@ impl Pet {
             if age >= Duration::days(7 * (self.birthdays as i64 + 1)) {
                 self.birthdays += 1;
                 out.push(Happening::Birthday(self.birthdays));
+            }
+            // Only the step that crosses the line, so a pet that is already older never announces it.
+            if self.offers_egg(at) && !self.offers_egg(self.last_tick) {
+                out.push(Happening::NewEgg);
             }
         }
     }
@@ -734,6 +752,18 @@ mod tests {
         let events = p.tick(noon() + Duration::days(1), &mut Ctx { tz: TZ, special_days: &days, roll: &mut || 1.0 });
         assert!(events.contains(&Happening::SpecialDay("Happy birthday, love! 💐".into())));
         assert_eq!(p.celebration(noon() + Duration::days(1), TZ, &days).unwrap().0, "special");
+    }
+
+    #[test]
+    fn a_new_egg_turns_up_once_after_two_weeks() {
+        let mut p = hatched(noon());
+        let two_weeks = noon() + Duration::days(14);
+        assert!(!p.t(two_weeks - Duration::minutes(5)).contains(&Happening::NewEgg));
+        assert!(!p.offers_egg(p.last_tick));
+        let eggs = |events: Vec<Happening>| events.iter().filter(|h| **h == Happening::NewEgg).count();
+        assert_eq!(eggs(p.t(two_weeks + Duration::minutes(5))), 1);
+        assert!(p.offers_egg(p.last_tick));
+        assert_eq!(eggs(p.t(two_weeks + Duration::days(60))), 0, "never again");
     }
 
     #[test]

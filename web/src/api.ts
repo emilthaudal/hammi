@@ -1,4 +1,4 @@
-import type { ActionType, FoodId, FoundTreasure, GameId, GiftResult, Household, PetView, Reaction } from "./types";
+import type { ActionType, FoodId, FoundTreasure, GameId, GiftResult, Household, MeadowPet, PetEvent, PetView, Reaction } from "./types";
 
 export class UnauthorizedError extends Error {
   constructor() {
@@ -57,20 +57,32 @@ export const api = {
 
   state: (token: string) => request<PetView>("/api/state", { token }),
 
-  action: (token: string, type: ActionType, extra?: { won: number; game: GameId } | { food: FoodId }) =>
+  /** `pet` is the pet it is meant for. Throws ApiError with status 409 when that one has moved to the Meadow. */
+  action: (token: string, pet: number, type: ActionType, extra?: { won: number; game: GameId } | { food: FoodId }) =>
     request<{ state: PetView; reaction: Reaction }>("/api/action", {
       method: "POST",
       token,
-      body: { type, ...extra },
+      body: { type, pet, ...extra },
     }),
 
-  /** Throws ApiError with status 409 when today's gift was already claimed. */
-  gift: (token: string) => request<GiftResult>("/api/gift", { method: "POST", token }),
+  /** Throws ApiError with status 409 when today's gift was already claimed, or `pet` has moved to the Meadow. */
+  gift: (token: string, pet: number) => request<GiftResult>("/api/gift", { method: "POST", token, body: { pet } }),
 
   treasures: (token: string) => request<{ items: FoundTreasure[] }>("/api/treasures", { token }),
 
-  rename: (token: string, name: string) =>
-    request<PetView>("/api/rename", { method: "POST", token, body: { name } }),
+  rename: (token: string, pet: number, name: string) =>
+    request<PetView>("/api/rename", { method: "POST", token, body: { pet, name } }),
+
+  /** Moves `pet` to the Meadow and starts a new egg. Throws ApiError with status 409 when someone else just did. */
+  acceptEgg: (token: string, pet: number, name: string) =>
+    request<PetView>("/api/egg", { method: "POST", token, body: { pet, name } }),
+
+  meadow: (token: string) => request<{ pets: MeadowPet[] }>("/api/meadow", { token }),
+
+  meadowDiary: (token: string, pet: number) => request<{ events: PetEvent[] }>(`/api/meadow/${pet}`, { token }),
+
+  meadowCuddle: (token: string, pet: number) =>
+    request<{ events: PetEvent[] }>(`/api/meadow/${pet}/cuddle`, { method: "POST", token }),
 
   household: (token: string) => request<Household>("/api/household", { token }),
 
