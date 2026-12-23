@@ -30,11 +30,11 @@ pub async fn new_household(name: &str, tz: &str) -> Result<()> {
     Ok(())
 }
 
-/// Replaces a household's code, and the key in its link for starting a new household. Everyone who is logged in stays logged in.
+/// Replaces a household's code, and the keys in its links for starting a new household and for friends. Everyone who is logged in stays logged in.
 pub async fn new_code(id: &str) -> Result<()> {
     let id: i64 = id.parse().context("the household's id is a number, see `hammi-server households`")?;
     let code = codes::generate();
-    let name: Option<String> = sqlx::query_scalar("UPDATE households SET code = $1, start_key = DEFAULT WHERE id = $2 RETURNING name")
+    let name: Option<String> = sqlx::query_scalar("UPDATE households SET code = $1, start_key = DEFAULT, friend_key = DEFAULT WHERE id = $2 RETURNING name")
         .bind(&code)
         .bind(id)
         .fetch_optional(&pool().await?)

@@ -210,6 +210,42 @@ h2 {
   font-size: 0.95rem;
 }
 
+/* Who is here, with the hug beside it, or below when the names are long. */
+.visit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px 12px;
+  max-width: 100%;
+}
+
+.visit .caption {
+  min-height: 0;
+}
+
+.hug {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  color: var(--accent);
+  transition: transform 0.12s ease-out;
+}
+
+.hug:active {
+  transform: scale(0.97);
+}
+
+.hug svg {
+  width: 20px;
+  height: 16px;
+}
+
+.hug rect {
+  fill: currentColor;
+}
+
 .banner {
   margin: 4px 52px 0;
   padding: 8px 16px;
@@ -663,6 +699,37 @@ h2 {
 
 .people button:disabled {
   opacity: 0.5;
+}
+
+.friends {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+}
+
+.friends li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  border-top: 1px solid var(--field-edge);
+  font-size: 0.95rem;
+}
+
+.friends li span {
+  flex: 1 1 60%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* A question with two answers has its own line. */
+.friends li:has(.chip + .chip) span {
+  flex-basis: 100%;
+}
+
+.friends .chip {
+  min-height: 44px;
 }
 
 .link {

@@ -2,7 +2,7 @@ import { blit, type Frame } from "./frame";
 import { bodySize, drawHammi, floatHearts, HOP, type Expr } from "./hammi";
 import * as S from "./sprites";
 
-// Pets from the Meadow, pottering about there or on a visit.
+// Pets from the Meadow, pottering about there, and anyone on a visit.
 
 const CUDDLE_MS = 2200;
 

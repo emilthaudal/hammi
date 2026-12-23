@@ -1,19 +1,20 @@
 import { useCallback, useEffect, useState } from "react";
+import { FriendLinkSheet } from "./components/Friends";
 import { GameScreen } from "./components/GameScreen";
 import { Login } from "./components/Login";
 import { Start } from "./components/Start";
 import { SwitchHousehold } from "./components/SwitchHousehold";
 import { movePush } from "./push";
-import { clearSession, loadSession, saveSession, saveWelcome, type Session } from "./storage";
+import { clearSession, loadFriendKey, loadSession, saveFriendKey, saveSession, saveWelcome, type Session } from "./storage";
 
 export type Link = { kind: "join" | "start"; secret: string };
 
-/** An invite link, /#join=<code>, or a start link, /#start=<key>. Takes it out of the address bar. */
-function takeLink(): Link | null {
-  const [, kind, secret] = location.hash.match(/^#(join|start)=(.+)$/) ?? [];
+/** An invite link, /#join=<code>, a start link, /#start=<key>, or a friend link, /#friend=<key>. Takes it out of the address bar. */
+function takeLink(): Link | { kind: "friend"; secret: string } | null {
+  const [, kind, secret] = location.hash.match(/^#(join|start|friend)=(.+)$/) ?? [];
   if (!secret) return null;
   history.replaceState(null, "", location.pathname + location.search);
-  const link = { kind: kind as Link["kind"], secret };
+  const link = { kind: kind as Link["kind"] | "friend", secret };
   try {
     return { ...link, secret: decodeURIComponent(secret) };
   } catch {
@@ -21,18 +22,28 @@ function takeLink(): Link | null {
   }
 }
 
-const openedWith = takeLink();
+const opened = takeLink();
+const openedWith = opened?.kind === "friend" ? null : opened;
 
 export function App() {
   const [session, setSession] = useState<Session | null>(loadSession);
   const [link, setLink] = useState(openedWith);
   const [switching, setSwitching] = useState(false);
+  /** From a friend link. It waits here, and on the device, while someone logs in or starts a household first. */
+  const [friendKey, setFriendKey] = useState(() => (opened?.kind === "friend" ? opened.secret : loadFriendKey()));
+  useEffect(() => saveFriendKey(friendKey), [friendKey]);
+  /** It couldn't be checked, so it is left alone until the app opens again. */
+  const [friendLater, setFriendLater] = useState(false);
 
   // A link opened while the app is already open.
   useEffect(() => {
     const onHashChange = () => {
       const link = takeLink();
       if (!link) return;
+      if (link.kind === "friend") {
+        setFriendLater(false);
+        return setFriendKey(link.secret);
+      }
       setLink(link);
       setSwitching(false);
     };
@@ -60,6 +71,8 @@ export function App() {
     if (session) movePush(session.token).catch(() => undefined);
   }, [session]);
 
+  const dropFriendKey = useCallback(() => setFriendKey(null), []);
+
   const logout = useCallback(() => {
     clearSession();
     setSession(null);
@@ -77,7 +90,7 @@ export function App() {
           onCancel={dropLink}
         />
       );
-    return <Login key={invite} invite={invite} onLogin={login} onCancel={session ? dropLink : undefined} />;
+    return <Login key={invite} invite={invite} befriending={friendKey !== null} onLogin={login} onCancel={session ? dropLink : undefined} />;
   }
   return (
     <>
@@ -89,6 +102,16 @@ export function App() {
           link={link}
           onStay={dropLink}
           onSwitch={() => setSwitching(true)}
+          onLogout={logout}
+        />
+      )}
+      {!link && friendKey && !friendLater && (
+        <FriendLinkSheet
+          key={friendKey}
+          session={session}
+          friendKey={friendKey}
+          onClose={dropFriendKey}
+          onLater={() => setFriendLater(true)}
           onLogout={logout}
         />
       )}

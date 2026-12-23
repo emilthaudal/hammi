@@ -35,6 +35,13 @@ const VISIT_LASTS: Duration = Duration::hours(2);
 /// At least this long between two visits; with the chance below that makes about one a week.
 const VISIT_GAP: Duration = Duration::days(4);
 const VISIT_CHANCE_PER_MINUTE: f64 = 1.0 / 1500.0;
+/// The start of the clock minute that `t` is in.
+fn whole_minute(t: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp(t.timestamp().div_euclid(60) * 60, 0).unwrap_or(t)
+}
+
+/// Fun from the first hug of a visit, for both pets.
+const HUG_FUN: f64 = 10.0;
 
 /// A configured date to celebrate every year, e.g. a birthday.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +76,8 @@ pub struct Ctx<'a> {
     pub special_days: &'a [SpecialDay],
     /// The ids of the household's pets in the Meadow, who may come to visit.
     pub meadow: &'a [i64],
+    /// The ids of the pets of its friends, who may come too.
+    pub friends: &'a [i64],
     /// Uniform random number in [0, 1).
     pub roll: &'a mut dyn FnMut() -> f64,
 }
@@ -79,8 +88,8 @@ pub struct Wish {
     pub until: DateTime<Utc>,
 }
 
-/// The latest visit from the Meadow. There is only ever one, and the next has to wait until its present is opened,
-/// so neither visits nor presents pile up.
+/// The latest visit from the Meadow, or from a friend's pet. There is only ever one, and the next has to wait until its
+/// present is opened, so neither visits nor presents pile up.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Visit {
     /// The visiting pet's id.
@@ -88,6 +97,15 @@ pub struct Visit {
     pub until: DateTime<Utc>,
     /// The present it leaves behind has been opened.
     pub opened: bool,
+    /// The two have hugged. Only the first hug of a visit does something.
+    #[serde(default)]
+    pub hugged: bool,
+}
+
+impl Visit {
+    fn is_on(&self, now: DateTime<Utc>) -> bool {
+        self.until > now
+    }
 }
 
 /// One small way in which a pet is like someone in the Meadow. Only for looks and fun, never a stat.
@@ -276,6 +294,9 @@ pub struct Pet {
     pub takes_after: Option<TakesAfter>,
     #[serde(default)]
     pub visit: Option<Visit>,
+    /// The latest visit from a friend's pet. Stored in a table of its own, see `friend_visits`.
+    #[serde(skip)]
+    pub friend_visit: Option<Visit>,
 }
 
 /// Something that happened during a tick, for the event log and notifications.
@@ -294,6 +315,8 @@ pub enum Happening {
     TookAfter(String),
     /// The pet with this id came by from the Meadow.
     Visited(i64),
+    /// The pet with this id came by from a friend's home, in this clock minute.
+    FriendVisited(i64, DateTime<Utc>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,6 +497,7 @@ impl Pet {
             groggy_since: None,
             takes_after: None,
             visit: None,
+            friend_visit: None,
         }
     }
 
@@ -504,6 +528,7 @@ impl Pet {
             egg_found_at: Some(now),
             last_local_date: self.last_local_date,
             visit: self.visit.clone(),
+            friend_visit: self.friend_visit.clone(),
             ..Pet::new(now, roll)
         };
         egg.end_visit(now);
@@ -572,18 +597,52 @@ impl Pet {
 
     /// Who is here from the Meadow right now.
     pub fn visitor(&self, now: DateTime<Utc>) -> Option<i64> {
-        self.visit.as_ref().filter(|v| v.until > now).map(|v| v.visitor)
+        self.visit.as_ref().filter(|v| v.is_on(now)).map(|v| v.visitor)
+    }
+
+    /// Whether a friend's pet is here right now.
+    pub fn friend_is_here(&self, now: DateTime<Utc>) -> bool {
+        self.friend_visit.as_ref().is_some_and(|v| v.is_on(now))
     }
 
     /// Who left a present that nobody has opened yet.
     pub fn present_from(&self, now: DateTime<Utc>) -> Option<i64> {
-        self.visit.as_ref().filter(|v| v.until <= now && !v.opened && self.stage != Stage::Egg).map(|v| v.visitor)
+        self.left_present(&self.visit, now).map(|v| v.visitor)
+    }
+
+    pub fn has_friends_present(&self, now: DateTime<Utc>) -> bool {
+        self.left_present(&self.friend_visit, now).is_some()
+    }
+
+    fn left_present<'a>(&self, visit: &'a Option<Visit>, now: DateTime<Utc>) -> Option<&'a Visit> {
+        visit.as_ref().filter(|v| !v.is_on(now) && !v.opened && self.stage != Stage::Egg)
     }
 
     fn end_visit(&mut self, at: DateTime<Utc>) {
-        if let Some(visit) = &mut self.visit {
+        for visit in [&mut self.visit, &mut self.friend_visit].into_iter().flatten() {
             visit.until = visit.until.min(at);
         }
+    }
+
+    pub fn open_present(&mut self, now: DateTime<Utc>) {
+        if let Some(visit) = [&mut self.visit, &mut self.friend_visit].into_iter().flatten().find(|v| !v.is_on(now) && !v.opened) {
+            visit.opened = true;
+        }
+    }
+
+    /// Hug whoever is visiting. None when nobody is, otherwise whether it is the first hug of the visit.
+    pub fn hug(&mut self, now: DateTime<Utc>) -> Option<bool> {
+        let visit = [&mut self.visit, &mut self.friend_visit].into_iter().flatten().find(|v| v.is_on(now))?;
+        let first = !std::mem::replace(&mut visit.hugged, true);
+        if first {
+            self.enjoy_hug();
+        }
+        Some(first)
+    }
+
+    /// More fun and nothing else: no care, no wish, and it sleeps on if it was asleep.
+    pub fn enjoy_hug(&mut self) {
+        self.fun = (self.fun + HUG_FUN).min(100.0);
     }
 
     /// What Hammi is celebrating today, if anything: (kind, text) with kind "special" or "birthday".
@@ -615,6 +674,10 @@ impl Pet {
             let hours = (step_end - self.last_tick).num_milliseconds() as f64 / 3_600_000.0;
             self.step(step_end, hours, ctx, &mut out);
             self.last_tick = step_end;
+        }
+        // An older server doesn't know about friends, so it leaves their visit going on when Hammi falls asleep or moves out.
+        if self.stage == Stage::Egg || self.asleep || self.lights_off {
+            self.end_visit(now);
         }
         out
     }
@@ -700,13 +763,24 @@ impl Pet {
             out.push(Happening::Wished(kind));
         }
 
+        // One roll in every clock minute, by the step that enters it. Every look at the pet is a step too, and a friend must not
+        // be able to tell from its pet's visits when someone here was looking.
+        let minute = whole_minute(at);
         // Early enough in the day, and with enough energy, to be over before Hammi sleeps.
-        let free = self.visit.as_ref().is_none_or(|v| v.opened && at - v.until >= VISIT_GAP);
+        let free = [&self.visit, &self.friend_visit].into_iter().flatten().all(|v| v.opened && minute - v.until >= VISIT_GAP);
+        let guests = ctx.meadow.len() + ctx.friends.len();
         let up = !self.asleep && !self.lights_off && self.groggy_since.is_none() && self.energy > 30.0;
-        if !ctx.meadow.is_empty() && free && up && (9..18).contains(&hour) && (ctx.roll)() < VISIT_CHANCE_PER_MINUTE {
-            let visitor = ctx.meadow[((ctx.roll)() * ctx.meadow.len() as f64) as usize];
-            self.visit = Some(Visit { visitor, until: at + VISIT_LASTS, opened: false });
-            out.push(Happening::Visited(visitor));
+        if minute > self.last_tick && guests > 0 && free && up && (9..18).contains(&hour) && (ctx.roll)() < VISIT_CHANCE_PER_MINUTE {
+            let i = ((ctx.roll)() * guests as f64) as usize;
+            let visit = |visitor| Some(Visit { visitor, until: minute + VISIT_LASTS, opened: false, hugged: false });
+            if let Some(&elder) = ctx.meadow.get(i) {
+                self.visit = visit(elder);
+                out.push(Happening::Visited(elder));
+            } else {
+                let friend = ctx.friends[i - ctx.meadow.len()];
+                self.friend_visit = visit(friend);
+                out.push(Happening::FriendVisited(friend, minute));
+            }
         }
 
         let before = self.poops_due.len();
@@ -926,7 +1000,7 @@ mod tests {
     impl Pet {
         /// Tick with no wishes and no special days.
         fn t(&mut self, now: DateTime<Utc>) -> Vec<Happening> {
-            self.tick(now, &mut Ctx { tz: TZ, special_days: &[], meadow: &[], roll: &mut || 1.0 })
+            self.tick(now, &mut Ctx { tz: TZ, special_days: &[], meadow: &[], friends: &[], roll: &mut || 1.0 })
         }
 
         fn a(&mut self, kind: ActionKind, won: u8, poop_delay: i64, now: DateTime<Utc>) -> Outcome {
@@ -980,7 +1054,7 @@ mod tests {
     #[test]
     fn wishes_appear_by_day_fade_and_can_be_granted() {
         let mut p = hatched(noon());
-        let events = p.tick(noon() + Duration::minutes(2), &mut Ctx { tz: TZ, special_days: &[], meadow: &[], roll: &mut || 0.0 });
+        let events = p.tick(noon() + Duration::minutes(2), &mut Ctx { tz: TZ, special_days: &[], meadow: &[], friends: &[], roll: &mut || 0.0 });
         assert!(matches!(events.as_slice(), [Happening::Wished(ActionKind::Snack)]));
         let fun = p.fun;
         let o = p.a(ActionKind::Snack, 0, 0, noon() + Duration::minutes(2));
@@ -994,7 +1068,7 @@ mod tests {
         assert!(p.wish.is_none(), "wishes fade quietly");
 
         let mut p = hatched(noon() + Duration::hours(9)); // 21:00, outside wish hours
-        p.tick(noon() + Duration::hours(9) + Duration::minutes(5), &mut Ctx { tz: TZ, special_days: &[], meadow: &[], roll: &mut || 0.0 });
+        p.tick(noon() + Duration::hours(9) + Duration::minutes(5), &mut Ctx { tz: TZ, special_days: &[], meadow: &[], friends: &[], roll: &mut || 0.0 });
         assert!(p.wish.is_none());
     }
 
@@ -1012,7 +1086,7 @@ mod tests {
         let days = SpecialDay::parse_list("06-02|Happy birthday, love! 💐; bad; 13-40|nope");
         assert_eq!(days.len(), 1);
         let mut p = hatched(noon());
-        let events = p.tick(noon() + Duration::days(1), &mut Ctx { tz: TZ, special_days: &days, meadow: &[], roll: &mut || 1.0 });
+        let events = p.tick(noon() + Duration::days(1), &mut Ctx { tz: TZ, special_days: &days, meadow: &[], friends: &[], roll: &mut || 1.0 });
         assert!(events.contains(&Happening::SpecialDay("Happy birthday, love! 💐".into())));
         assert_eq!(p.celebration(noon() + Duration::days(1), TZ, &days).unwrap().0, "special");
     }
@@ -1212,7 +1286,7 @@ mod tests {
 
     /// Tick with someone in the Meadow who comes by at every chance. Returns how many visits began.
     fn visits(p: &mut Pet, now: DateTime<Utc>) -> usize {
-        let events = p.tick(now, &mut Ctx { tz: TZ, special_days: &[], meadow: &[7], roll: &mut || 0.0 });
+        let events = p.tick(now, &mut Ctx { tz: TZ, special_days: &[], meadow: &[7], friends: &[], roll: &mut || 0.0 });
         events.iter().filter(|h| **h == Happening::Visited(7)).count()
     }
 
@@ -1264,18 +1338,75 @@ mod tests {
     #[test]
     fn a_visit_is_a_surprise_of_about_once_a_week() {
         use rand::{rngs::StdRng, RngExt, SeedableRng};
-        let mut rng = StdRng::seed_from_u64(1);
-        let (mut p, mut seen) = (hatched(noon()), 0);
-        for hour in 1..24 * 7 * 100 {
-            let mut ctx = Ctx { tz: TZ, special_days: &[], meadow: &[7, 8], roll: &mut || rng.random() };
-            let events = p.tick(noon() + Duration::hours(hour), &mut ctx);
-            seen += events.iter().filter(|h| matches!(h, Happening::Visited(_))).count();
-            if p.present_from(p.last_tick).is_some() {
-                p.visit.as_mut().unwrap().opened = true;
+        let twenty: Vec<i64> = (20..40).collect();
+        for (meadow, friends) in [(&[7, 8][..], &[][..]), (&[7, 8], &twenty), (&[], &[20]), (&[], &twenty)] {
+            let mut rng = StdRng::seed_from_u64(1);
+            let (mut p, mut elders, mut friendly) = (hatched(noon()), 0, 0);
+            for hour in 1..24 * 7 * 100 {
+                let mut ctx = Ctx { tz: TZ, special_days: &[], meadow, friends, roll: &mut || rng.random() };
+                let events = p.tick(noon() + Duration::hours(hour), &mut ctx);
+                elders += events.iter().filter(|h| matches!(h, Happening::Visited(_))).count();
+                friendly += events.iter().filter(|h| matches!(h, Happening::FriendVisited(..))).count();
+                assert!(!(p.visitor(p.last_tick).is_some() && p.friend_is_here(p.last_tick)), "one at a time");
+                for visit in [&mut p.visit, &mut p.friend_visit].into_iter().flatten().filter(|v| v.until <= p.last_tick) {
+                    visit.opened = true;
+                }
+                p.energy = p.energy.max(50.0);
             }
-            p.energy = p.energy.max(50.0);
+            let seen = elders + friendly;
+            assert!((80..=120).contains(&seen), "{seen} visits in 100 weeks with {} friends", friends.len());
+            assert_eq!((elders > 0, friendly > 0), (!meadow.is_empty(), !friends.is_empty()));
         }
-        assert!((80..=120).contains(&seen), "{seen} visits in 100 weeks");
+    }
+
+    #[test]
+    fn looking_often_changes_nothing_about_visits() {
+        use rand::{rngs::StdRng, RngExt, SeedableRng};
+        let visits = |every: i64| {
+            let mut rng = StdRng::seed_from_u64(1);
+            let (mut p, mut seen) = (hatched(noon()), vec![]);
+            let (mut now, end) = (noon() + Duration::seconds(17), noon() + Duration::weeks(8));
+            while now < end {
+                // With a wish already there, only visits roll.
+                (p.wish, p.energy) = (Some(Wish { kind: ActionKind::Pet, until: end }), 90.0);
+                let mut ctx = Ctx { tz: TZ, special_days: &[], meadow: &[7], friends: &[20, 21], roll: &mut || rng.random() };
+                let events = p.tick(now, &mut ctx);
+                if events.iter().any(|h| matches!(h, Happening::Visited(_) | Happening::FriendVisited(..))) {
+                    let visit = [&p.visit, &p.friend_visit].into_iter().flatten().max_by_key(|v| v.until).unwrap();
+                    seen.push((visit.visitor, visit.until));
+                }
+                for visit in [&mut p.visit, &mut p.friend_visit].into_iter().flatten().filter(|v| v.until <= now) {
+                    visit.opened = true;
+                }
+                now += Duration::seconds(every);
+            }
+            seen
+        };
+        let ticker = visits(60);
+        assert!(ticker.len() >= 5 && ticker.iter().any(|(id, _)| *id >= 20), "{ticker:?}");
+        assert!(ticker.iter().all(|(_, until)| until.timestamp_subsec_nanos() == 0 && until.timestamp() % 60 == 0), "{ticker:?}");
+        for every in [2, 5] {
+            assert_eq!(visits(every), ticker, "looking every {every} seconds");
+        }
+    }
+
+    #[test]
+    fn a_hug_is_fun_once_a_visit_and_nothing_else() {
+        let mut p = hatched(noon());
+        assert_eq!(p.hug(noon()), None, "nobody is here");
+        visits(&mut p, noon() + Duration::minutes(5));
+        p.wish = Some(Wish { kind: ActionKind::Pet, until: noon() + Duration::hours(3) });
+        p.fun = 50.0;
+        let before = serde_json::to_value(&p).unwrap();
+        assert_eq!((p.hug(p.last_tick), p.hug(p.last_tick), p.fun), (Some(true), Some(false), 60.0));
+        let mut after = serde_json::to_value(&p).unwrap();
+        (after["fun"], after["visit"]["hugged"]) = (before["fun"].clone(), false.into());
+        assert_eq!(after, before);
+
+        (p.fun, p.visit.as_mut().unwrap().hugged) = (97.0, false);
+        p.hug(p.last_tick);
+        assert_eq!(p.fun, 100.0);
+        assert_eq!(p.hug(noon() + Duration::hours(4)), None, "it has gone home");
     }
 
     #[test]
@@ -1341,7 +1472,7 @@ mod tests {
             let mut now = noon();
             while p.stage != Stage::Adult {
                 now += Duration::minutes(10);
-                p.tick(now, &mut Ctx { tz: TZ, special_days: &[], meadow: &[], roll });
+                p.tick(now, &mut Ctx { tz: TZ, special_days: &[], meadow: &[], friends: &[], roll });
                 let hour = now.with_timezone(&TZ).hour();
                 if p.asleep && hour == 21 && now.minute() == 50 && roll() < self.lights {
                     p.a(ActionKind::Lights, 0, 0, now);

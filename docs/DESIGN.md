@@ -17,7 +17,7 @@ Postgres is the source of truth; the server keeps no pet in memory. Every reques
 
 The server closes a database connection that has been idle for 30 seconds. A network can drop connections without closing them, and the ticker would otherwise try the dead ones one a minute while no pet moves on.
 
-Requests of one household also take turns inside the server, before they take a database connection. Otherwise a flood from one household would hold all 10 connections while it waits for its own pet, and everyone else would wait with it. At most 32 requests of a household can be under way, and one waits at most 10 seconds for its turn; after that the answer is a friendly 429. Each takes a few milliseconds, so a family doesn't come near that. The ticker doesn't take turns: it waits for the pet's row only.
+Requests of one household also take turns inside the server, before they take a database connection. Otherwise a flood from one household would hold all 10 connections while it waits for its own pet, and everyone else would wait with it. At most 32 requests of a household can be under way, and one waits at most 10 seconds for its turn; after that the answer is a friendly 429. Each takes a few milliseconds, so a family doesn't come near that. The ticker doesn't take turns: it waits for the pet's row only. A request that concerns two households, such as a yes to a friend link, takes only the turn of the household that sends it, so no two requests can wait for each other's turns.
 
 Deployed as one Railway service from the root `Dockerfile`, plus a Postgres database.
 
@@ -55,6 +55,19 @@ Anyone can give someone else a hamster of their own. Next to the invite, Setting
 - **Limits:** 10 new households in 24 hours with one key and 30 with all keys together, counted in the database (`started_with` is the key that was used). After that the answer is a friendly 429. Those from `new-household` don't count. Wrong keys count as wrong codes, see above. The server makes one household at a time; whoever has waited 2 seconds for a turn gets a friendly 429, so a flood doesn't take the database connections from everyone else.
 - **Stopping a leaked link:** `new-code` replaces the key together with the code. Households already started with it stay, and so do their own links.
 
+### Friends
+
+Two households can be friends. All it does is let their pets visit each other, see Visitors. Nobody is told by push about any of this, and there is nothing to compare, score or answer in time.
+
+- **The friend link**, `https://<host>/#friend=<key>`, is shared from Settings. The key is a random secret of its own (`friend_key`), never the code or the start key. Sharing it is the household's yes, so whoever opens it is asked "Be friends with …?", and a yes makes it mutual at once. Someone who isn't logged in is told that they need a hamster first; the key waits on the device until they have answered. Your own link, and that of someone who is a friend already, says so. A wrong key counts as a wrong code, but is a 404, because the app takes a 401 for being logged out.
+- **After a start link** the new household can ask whoever gave them the egg (`friend_offer`). That needs a yes from both, because sharing an egg is not a yes to being friends. Both questions are one quiet line below the device that can be left alone for ever. The new household's question doesn't name the other, because a start link doesn't say whose it is. It can be answered once, and nobody hears of a no.
+- **What friends see:** the pet's name and looks, and the household's name, in the list of friends and during a visit. Never the code or keys, the diary, who lives there, the pet's stats or mood, or when anyone plays. The API returns nothing else either, not even ids: a friend is known by the friendship's random id. The test `friends_see_only_a_name_a_look_and_a_household` lists every field.
+- **Names from another household** are cleaned up before they are shown or written in a diary: no invisible characters or ones that turn the text around, and at most two accents on a letter.
+- **Ending it** takes a confirm, works from either side and tells the other nothing. There are no more visits; one that is going on ends as usual, and presents and diary lines stay. The household's friend key is replaced, so an old link doesn't undo it.
+- **Limits:** 20 friends, and 10 households waiting for an answer. `new-code` replaces the friend key too; friends stay.
+
+`friendships` has one row for a pair, with the lower household id first; `waiting_for` is the one that still has to say yes. Whoever changes a friendship locks both households in that order first, and none of it touches a pet.
+
 ### What one household can store
 
 Anyone with a start link can log in, so nothing a member sends may grow without end. These limits are far above what a family needs:
@@ -74,10 +87,10 @@ Run in the deployed container (`railway ssh`), after the server has started once
 ```
 hammi-server new-household "<name>" [--tz Europe/Copenhagen]   makes a household with a new egg, prints its code and invite link
 hammi-server households                                        lists id, name, number of members and creation date, never codes
-hammi-server new-code <household id>                           replaces the household's code and start key, prints the new code and its link
+hammi-server new-code <household id>                           replaces the household's code, start key and friend key, prints the new code and its link
 ```
 
-The egg starts hatching at the household's first sign-in. A new code stops the old one, its invite links and the household's start link from working, also `HAMMI_PASSCODE` for the first household; everyone signed in stays signed in. Codes, keys, tokens and names are never logged.
+The egg starts hatching at the household's first sign-in. A new code stops the old one, its invite links and the household's start and friend links from working, also `HAMMI_PASSCODE` for the first household; everyone signed in stays signed in. Codes, keys, tokens and names are never logged.
 
 ## Pet state
 
@@ -180,11 +193,19 @@ One of those that apply is picked, all equally likely. It is told once, in that 
 
 ### Visitors
 
-Now and then someone from the Meadow drops by: each minute between 9 and 18 local time there is a 1-in-1500 chance, but not within 4 days of the last visit, so about once a week. Never while Hammi is an egg, asleep, woken from its sleep, low on energy (30 or less) or in the dark. The visitor potters about beside Hammi for 2 hours, or until Hammi falls asleep or the lights go out, and is away from the Meadow meanwhile. A diary line says it came. There is no push.
+Now and then someone drops by, from the Meadow or a friend's pet (not an egg), all equally likely: every clock minute between 9 and 18 local time there is one 1-in-1500 chance, however often anyone looks, but not within 4 days of the last visit, so about once a week however many there are. Never while Hammi is an egg, asleep, woken from its sleep, low on energy (30 or less) or in the dark. The visitor potters about beside Hammi for 2 hours, or until Hammi falls asleep or the lights go out, and is away from the Meadow meanwhile. A diary line says it came. There is no push.
+
+**A friend's pet** is only a picture of it, taken when it comes: at home it stays as it is, and can be looked after as always. Its own diary says where it went ("Pip went to see Hammi at Home").
+
+**No news of who was looking.** Every request moves the pet forward, so whatever a friend hears must not depend on when that happens. The chance of a visit is rolled once per clock minute, by whatever enters it first; a visit counts from that whole minute; and its line reaches the friend 2 minutes later, with that time on it, when the ticker has been by in any case. A hug's line keeps to the time the visit was due to end, plus the same 2 minutes, also when the lights went out before. What remains is coarse: a hug says that someone was there during that visit, and a next visit that the last present was opened.
+
+**A hug.** While someone is here, a Hug button beside the line below the device lets Hammi hug them, with an animation for both. The first hug of a visit gives Hammi 10 fun and a diary line; a friend's pet gets the same at home, once the visit was due to end. Hugs after that only play the animation. It doesn't wake anyone, count as care or grant a wish. A visitor from the Meadow is always happy already. The app never says how the visiting pet is doing, or that a hug was missed. Tapping the screen still cuddles Hammi itself.
 
 When it leaves, it leaves a **present for the household**. It waits as long as it takes, also through a new egg (it comes back into view once that hatches), and whoever opens it first gets their name on it (`POST /api/present`; for anyone after that it is a 409).
 
-The latest visit is all that is stored (`visit` in the pet's JSON: who, until when, and whether the present is opened), and the next one can't begin before the present is opened. So there is never more than one visitor or one present, also after the server was down for months.
+The latest visit is all that is stored (who, until when, whether the present is opened and whether they hugged), and the next one can't begin before the present is opened. So there is never more than one visitor or one present, also after the server was down for months. For the Meadow it is `visit` in the pet's JSON. For a friend it is in `friend_visits`, because a server from before friends would look for the visitor in the Meadow.
+
+What a friend's pet brings home, a diary line or the fun of a hug, waits in `outings` until its own household's next tick picks it up under its own lock. So nobody ever holds the locks on two pets, and it counts exactly once, also with two servers or after a restart. It is dropped if the pet has moved to the Meadow or the friendship has ended.
 
 **Next to the daily gift.** They are separate: the daily gift is one per member per day from Hammi, the visitor's present is one per visit for everyone together, and neither uses up or delays the other. The app shows one at a time, in the same place, today's gift first. During a visit the LCD has no room for the egg, the cake and the present; their lines below the device stay.
 
@@ -288,6 +309,7 @@ POST   /api/household       { name } → { name, code, startKey }               
 GET    /api/state           → PetView
 POST   /api/action          { type, pet?, won?, game?, food? } → { state: PetView, reaction }  409 if `pet` has moved to the Meadow
 POST   /api/gift            { pet?, known? } → { item, isNew, state: PetView } 409 if already claimed today, or as for action
+POST   /api/hug             { pet } → PetView                          hugs the visitor; 409 if nobody is here (any more), or as for action
 POST   /api/present         → { item, isNew, state: PetView }          a visitor's present; 409 if there is none (any more)
 GET    /api/album           → { pets: { id, name, form, secretForm, fur, patch, hatchedAt, movedAt, favouriteFood }[] }  every hatched pet, first one first; movedAt is null for the one at home
 GET    /api/treasures       → { items: { item, count, firstFoundBy, firstFoundAt }[] }  found items only
@@ -297,6 +319,12 @@ GET    /api/meadow          → { pets, decorations: { item, x, y }[] }  pets as
 POST   /api/decorate        { item, at: [x, y] | null } → { decorations }  places, moves or (null) takes back; 404 if the household doesn't have the treasure
 GET    /api/meadow/{id}     → { events }                               the newest 500 diary lines, newest first
 POST   /api/meadow/{id}/cuddle → { events }                            404 if this household has no such pet there
+GET    /api/friends         → { key, friends: { id, name }[], requests: { id, name }[], ask }  `key` is for the friend link; `ask`: nobody has answered yet whether to ask who gave them the egg
+POST   /api/friends/check   { key } → { name, is: "new" | "friends" | "own" }  whose friend link it is; 404 on a wrong key, 429 after too many wrong ones
+POST   /api/friends         { key } → (as GET)                         be friends; 400 for your own link, 409 without room, 404 and 429 as above
+POST   /api/friends/ask     { yes } → (as GET)                         ask who gave them the egg, or never do; 409 when too many are waiting there
+POST   /api/friends/answer  { id, yes } → (as GET)                     answers a request; 409 without room
+POST   /api/friends/end     { id } → (as GET)
 GET    /api/push/key        → { publicKey }                            VAPID public key, base64url
 POST   /api/push/subscribe  PushSubscription JSON (endpoint, keys.p256dh, keys.auth) → 204
 POST   /api/push/unsubscribe { endpoint } → 204
@@ -330,7 +358,7 @@ type PetView = {
   giftAvailable: boolean;     // for the requesting player
   favouriteFood: "seeds" | "carrot" | "corn" | "sunflower" | "strawberry" | "peanut" | null; // once discovered
   eggOffered: boolean;        // a new egg is waiting
-  visitor: (a pet as in the album) | null; // here from the Meadow right now
+  visitor: (a pet as in the album) | { id: 0, name, from, stage, form, secretForm, fur, patch } | null; // here right now, from the Meadow or a friend; `from` is the friend's household
   presentFrom: string | null; // the name of the visitor whose present is waiting
 };
 ```
