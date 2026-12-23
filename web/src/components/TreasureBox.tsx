@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, UnauthorizedError } from "../api";
 import { FROM_VISITORS, TREASURES } from "../game/treasures";
 import type { FoundTreasure, TreasureId } from "../types";
@@ -9,6 +9,10 @@ type Props = { token: string; petName: string; onClose: () => void; onUnauthoriz
 export function TreasureBox({ token, petName, onClose, onUnauthorized }: Props) {
   const [found, setFound] = useState<Map<TreasureId, FoundTreasure> | null>(null);
   const [error, setError] = useState(false);
+  const panel = useRef<HTMLElement>(null);
+
+  // The button in the diary that opened this is gone, so focus starts here.
+  useEffect(() => panel.current?.focus({ preventScroll: true }), []);
 
   useEffect(() => {
     api
@@ -18,7 +22,7 @@ export function TreasureBox({ token, petName, onClose, onUnauthorized }: Props) 
   }, [token, onUnauthorized]);
 
   return (
-    <section className="card treasures" aria-label="Treasure box">
+    <section className="card treasures" aria-label="Treasure box" ref={panel} tabIndex={-1}>
       <header>
         <h2>Treasure box</h2>
         <button type="button" className="link" onClick={onClose}>

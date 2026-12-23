@@ -58,7 +58,9 @@ export class LeftRight implements MiniGame {
         drawText(f, "<", 1, 14);
         drawText(f, ">", W - 4, 14);
       }
-      drawText(f, "?", x + Math.floor(w / 2) - 1, top - 7);
+      // Beside the head when there is a hat in the way.
+      if (ctx.hat || ctx.body.cap) drawText(f, "?", x + w + 1, top);
+      else drawText(f, "?", x + Math.floor(w / 2) - 1, top - 7);
     } else {
       const right = this.results[this.results.length - 1];
       flip = this.dir < 0;

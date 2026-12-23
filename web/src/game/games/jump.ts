@@ -7,6 +7,7 @@ import { drawEndScreen, END_SCREEN_MS, MAX_SCORE, type GameContext, type MiniGam
 const PEBBLES = 20;
 const GRAVITY = 90; // px/s²
 const JUMP = 36; // px/s upwards
+const HIT_HALF = 2.5; // px to each side of the middle that a pebble can hit
 const HIT_PAUSE_MS = 900;
 const FLOOR = GROUND - 2; // the wheel's rungs take the bottom two rows
 
@@ -57,7 +58,7 @@ export class WheelRun implements MiniGame {
 
     const dt = Math.min(0.1, (t - this.last) / 1000);
     this.last = t;
-    const { w, h } = bodySize(ctx.body);
+    const { h } = bodySize(ctx.body);
     const hx = 3;
     const running = this.hitAt === null;
 
@@ -74,9 +75,10 @@ export class WheelRun implements MiniGame {
         this.spawned++;
         this.nextPebble = t + 1300 + Math.random() * 900 - Math.min(400, this.cleared * 20);
       }
-      // Forgiving hitbox: the middle of Hammi's body, near the floor.
-      const left = hx + w * 0.3;
-      const right = hx + w * 0.7;
+      // Forgiving hitbox: a bit under Hammi's face, the same for every body, whatever it wears.
+      const middle = hx + ctx.body.face.cx + 0.5;
+      const left = middle - HIT_HALF;
+      const right = middle + HIT_HALF;
       for (const p of this.pebbles) {
         if (p.cleared) continue;
         if (p.x + S.pebble.w < left) {

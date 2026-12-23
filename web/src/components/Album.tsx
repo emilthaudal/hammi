@@ -28,6 +28,10 @@ function summary(forms: Tile[], furs: Tile[]): string {
 export function Album({ token, onClose, onUnauthorized }: Props) {
   const [pets, setPets] = useState<PetCard[] | null>(null);
   const [error, setError] = useState(false);
+  const panel = useRef<HTMLElement>(null);
+
+  // The button in the diary that opened this is gone, so focus starts here.
+  useEffect(() => panel.current?.focus({ preventScroll: true }), []);
 
   useEffect(() => {
     api
@@ -47,7 +51,7 @@ export function Album({ token, onClose, onUnauthorized }: Props) {
   }));
 
   return (
-    <section className="card album" aria-label="Album">
+    <section className="card album" aria-label="Album" ref={panel} tabIndex={-1}>
       <header>
         <h2>Album</h2>
         <button type="button" className="link" onClick={onClose}>

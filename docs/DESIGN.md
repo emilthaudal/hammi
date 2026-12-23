@@ -97,11 +97,11 @@ Four more forms come from a particular, kind way of caring before the pet is 96 
 | `starry` | at least 7 wishes granted | cape that flutters, holds a twinkling star |
 | `curious` | has eaten all six foods and played all three games | explorer hat, round glasses, neckerchief |
 | `blossom` | balanced care: of food (meals + snacks), plays, cleans and cuddles, the least is at least 4 and at least half of the most | peeks out of a flower |
-| `dreamy` | slept through to the morning with the lights off on at least 3 nights | nightcap, cuddles a moon |
+| `dreamy` | lights off from midnight or earlier until the morning on at least 3 nights, and ordinary care: at least 4 times food, and at least 4 plays and cuddles together | nightcap, cuddles a moon |
 
 `form` is still set, to what the pet would have been without the secret. Versions of the app from before the secret forms show that one, and so does an app that doesn't know a `secretForm` yet. A pet that is already an adult never changes, and there is no backfill.
 
-The game never explains these rules. How to play says that a few forms are secret, and the album hints at them. `cargo test every_form -- --nocapture` prints how often each form comes up in 900 made-up households with nine kinds of habits.
+The game never explains these rules. How to play says that a few forms are secret, and the album hints at them. `cargo test every_form -- --nocapture` prints how often each form comes up in 1000 made-up households with ten kinds of habits.
 
 ### Fur colours
 
