@@ -31,7 +31,7 @@ Run the tests with `cargo test` in `server/`. They create their own databases in
 
 ## Deploy (Railway)
 
-One service built from the root `Dockerfile`:
+One service built from the root `Dockerfile`, with these settings on the service itself (Railway no longer reads a `railway.json`): healthcheck path `/api/health`, restart on failure, one replica.
 
 1. Add a Postgres database to the project and set `DATABASE_URL` on the service to it.
 2. Set `HAMMI_PASSCODE`, `VAPID_PRIVATE_KEY`, `VAPID_PUBLIC_KEY` and `VAPID_SUBJECT` (`mailto:you@example.com`).

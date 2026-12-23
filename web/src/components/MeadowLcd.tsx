@@ -69,6 +69,8 @@ export function MeadowLcd({ scene, selected, onTap }: Props) {
   useEffect(() => {
     scene.selected = selected;
     if (selected === null) return;
+    // To the top, where the card leaves the scene in view.
+    window.scrollTo(0, 0);
     const view = viewRef.current!;
     const left = scene.centreOf(selected) * cell.current - view.clientWidth / 2;
     view.scrollTo({ left, behavior: reducedMotion() ? "auto" : "smooth" });

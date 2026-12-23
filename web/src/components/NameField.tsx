@@ -1,5 +1,5 @@
 import { useId, useState, type FormEvent } from "react";
-import { UnauthorizedError } from "../api";
+import { refusal, UnauthorizedError } from "../api";
 
 type Props = {
   label: string;
@@ -25,7 +25,7 @@ export function NameField({ label, value, maxLength, onSave, onLogout }: Props) 
       setMessage("Saved!");
     } catch (err) {
       if (err instanceof UnauthorizedError) return onLogout();
-      setMessage("Couldn't save the name. Try again.");
+      setMessage(refusal(err) ?? "Couldn't save the name. Try again.");
     } finally {
       setSaving(false);
     }

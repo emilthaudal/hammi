@@ -158,15 +158,25 @@ async fn view(w: &mut World, member_id: i64) -> ApiResult<PetView> {
 fn clean_text<'a>(what: &str, raw: &'a str) -> ApiResult<&'a str> {
     let text = raw.trim();
     if text.chars().any(char::is_control) {
-        return Err(bad_request(&format!("{what} can't contain control characters")));
+        return Err(bad_request(&format!("That {what} has a character in it that Hammi can't read. Try typing it again.")));
     }
     Ok(text)
 }
 
+/// Characters that show nothing: spaces, Unicode's "default ignorable" ones and the empty Braille pattern.
+fn invisible(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(c,
+            '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{2800}' | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFF8}' | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}')
+}
+
 pub fn clean_name(raw: &str, max: usize) -> ApiResult<String> {
     let name = clean_text("name", raw)?;
-    if name.is_empty() || name.chars().count() > max {
-        return Err(bad_request(&format!("name must be 1–{max} characters")));
+    if name.chars().all(invisible) || name.chars().count() > max {
+        return Err(bad_request(&format!("Pick a name of 1 to {max} characters.")));
     }
     Ok(name.to_string())
 }
@@ -177,15 +187,20 @@ pub const HOUSEHOLD_NAME_MAX: usize = 32;
 async fn enter(s: &Shared, headers: &HeaderMap, code: &str) -> ApiResult<Household> {
     let code = clean_text("code", code)?;
     let from = Address::of(headers);
-    if !s.guesses.allow(from, Instant::now()) {
+    let too_many = || {
         let text = "That's a lot of tries! Take a little break and try again in ten minutes.";
-        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, text.into()));
+        ApiError(StatusCode::TOO_MANY_REQUESTS, text.into())
+    };
+    if !s.guesses.allow(from, Instant::now()) {
+        return Err(too_many());
     }
-    let found = db::household_by_code(&s.pool, code).await;
-    if !matches!(found, Ok(None)) {
-        s.guesses.was_right(from);
+    let found = db::household_by_code(&s.pool, code).await?;
+    // Asked again, because other tries may have been answered meanwhile.
+    let allowed = if found.is_some() { s.guesses.allow(from, Instant::now()) } else { s.guesses.wrong(from, Instant::now()) };
+    if !allowed {
+        return Err(too_many());
     }
-    found?.ok_or(ApiError(StatusCode::UNAUTHORIZED, "that's not a code we know".into()))
+    found.ok_or(ApiError(StatusCode::UNAUTHORIZED, "that's not a code we know".into()))
 }
 
 #[derive(Deserialize)]
@@ -256,13 +271,18 @@ struct ActionReq {
     #[serde(default)]
     game: Game,
     food: Option<Food>,
-    /// The pet it is meant for. Older versions of the app don't say.
+    /// The pet it is meant for. Older versions of the app don't say, see `check_pet`.
     pet: Option<i64>,
 }
 
-/// Refuse something meant for a pet that has moved to the Meadow since.
-fn check_pet(w: &World, meant: Option<i64>) -> ApiResult<()> {
-    if meant.is_some_and(|id| id != w.pet_id) {
+/// Refuse something meant for a pet that has moved to the Meadow since. Without an id there is no telling,
+/// so once a pet has moved that is refused too.
+async fn check_pet(w: &mut World, meant: Option<i64>) -> ApiResult<()> {
+    let stale = match meant {
+        Some(id) => id != w.pet_id,
+        None => w.has_meadow().await?,
+    };
+    if stale {
         return Err(conflict(format!("Someone just started a new egg! Say hello to {}.", w.pet.name)));
     }
     Ok(())
@@ -286,7 +306,7 @@ async fn action(State(s): State<Shared>, who: Member, Json(req): Json<ActionReq>
         }
     }
     let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
-    check_pet(&w, req.pet)?;
+    check_pet(&mut w, req.pet).await?;
     if matches!(req.kind, ActionKind::Meal | ActionKind::Snack) {
         w.pet.ensure_favourite(rand::random::<f64>());
     }
@@ -349,7 +369,7 @@ struct EggReq {
 async fn accept_egg(State(s): State<Shared>, who: Member, Json(req): Json<EggReq>) -> ApiResult<Json<PetView>> {
     let name = clean_name(&req.name, PET_NAME_MAX)?;
     let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
-    check_pet(&w, Some(req.pet))?;
+    check_pet(&mut w, Some(req.pet)).await?;
     if !w.pet.offers_egg(w.now) {
         return Err(conflict("There's no new egg yet."));
     }
@@ -435,7 +455,7 @@ const PET_NAME_MAX: usize = 16;
 async fn rename(State(s): State<Shared>, who: Member, Json(req): Json<RenamePetReq>) -> ApiResult<Json<PetView>> {
     let name = clean_name(&req.name, PET_NAME_MAX)?;
     let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
-    check_pet(&w, req.pet)?;
+    check_pet(&mut w, req.pet).await?;
     let old = std::mem::replace(&mut w.pet.name, name.clone());
     w.add_event(w.now, &who.name, &format!("{} renamed {old} to {name}", who.name)).await?;
     let state = view(&mut w, who.id).await?;

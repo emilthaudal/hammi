@@ -1,5 +1,5 @@
 // Hammi service worker: push notifications and an offline app shell.
-const CACHE = "hammi-v1";
+const CACHE = "hammi-v2";
 const SHELL = [
   "/",
   "/manifest.webmanifest",
@@ -8,8 +8,27 @@ const SHELL = [
   "/icons/apple-touch-icon.png",
 ];
 
+/** The hashed files under /assets that an index.html loads. */
+const assetsOf = async (page) => (await page.text()).match(/\/assets\/[^"']+/g) ?? [];
+
+/** Keep the newest page for offline use, and drop the assets of older builds. */
+async function keepPage(page) {
+  const cache = await caches.open(CACHE);
+  const used = await assetsOf(page.clone());
+  await cache.put("/", page);
+  for (const req of await cache.keys()) {
+    const { pathname } = new URL(req.url);
+    if (pathname.startsWith("/assets/") && !used.includes(pathname)) await cache.delete(req);
+  }
+}
+
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL)));
+  event.waitUntil(
+    caches.open(CACHE).then(async (cache) => {
+      await cache.addAll(SHELL);
+      await cache.addAll(await assetsOf(await cache.match("/")));
+    }),
+  );
   self.skipWaiting();
 });
 
@@ -32,8 +51,7 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       fetch(req)
         .then((res) => {
-          const copy = res.clone();
-          caches.open(CACHE).then((cache) => cache.put("/", copy));
+          if (res.ok) event.waitUntil(keepPage(res.clone()));
           return res;
         })
         .catch(() => caches.match("/")),
@@ -41,10 +59,12 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Static assets: serve from cache, refresh in the background.
+  // Hashed assets never change: the cached copy is good for ever.
+  // Other static files: serve from cache, refresh in the background.
   event.respondWith(
     caches.open(CACHE).then(async (cache) => {
       const cached = await cache.match(req);
+      if (cached && url.pathname.startsWith("/assets/")) return cached;
       const fresh = fetch(req)
         .then((res) => {
           if (res.ok) cache.put(req, res.clone());

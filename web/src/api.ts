@@ -15,11 +15,15 @@ export class ApiError extends Error {
   }
 }
 
+/** The server's own words, when it refused what was typed. */
+export function refusal(e: unknown): string | null {
+  return e instanceof ApiError && (e.status === 400 || e.status === 429) ? e.message : null;
+}
+
 /** What to say when a code wasn't accepted. */
 export function codeError(e: unknown): string {
   if (e instanceof UnauthorizedError) return "That code doesn't match a household. Check it and try again.";
-  if (e instanceof ApiError && e.status === 429) return e.message;
-  return "Couldn't reach Hammi. Try again.";
+  return refusal(e) ?? "Couldn't reach Hammi. Try again.";
 }
 
 type RequestOptions = { method?: string; body?: unknown; token?: string | null };

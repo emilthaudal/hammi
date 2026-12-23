@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { api, codeError } from "../api";
 import { Scene } from "../game/scene";
 import type { Session } from "../storage";
@@ -70,13 +70,29 @@ export function Login({ invite, onLogin, onCancel }: Props) {
     if (invite) open(invite);
   }, [invite, open]);
 
+  // Take keyboards and screen readers along to the names. With none to pick, the name field takes focus itself.
+  const picker = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (home && home.members.length > 0) picker.current!.focus();
+  }, [home]);
+
+  // Leaving while a login is on its way means its answer no longer counts.
+  const attempt = useRef(0);
+  const abandon = () => {
+    attempt.current++;
+  };
+  useEffect(() => abandon, []);
+
   const enter = async (name: string) => {
     if (!home) return;
+    const mine = ++attempt.current;
     setBusy(true);
     setError(null);
     try {
-      onLogin(await api.login(home.code, name));
+      const session = await api.login(home.code, name);
+      if (attempt.current === mine) onLogin(session);
     } catch (e) {
+      if (attempt.current !== mine) return;
       setError(codeError(e));
       setBusy(false);
     }
@@ -96,6 +112,8 @@ export function Login({ invite, onLogin, onCancel }: Props) {
 
   const back = () => {
     if (onCancel) return onCancel();
+    abandon();
+    setBusy(false);
     setHome(null);
     setError(null);
   };
@@ -114,6 +132,7 @@ export function Login({ invite, onLogin, onCancel }: Props) {
             <input
               id="code"
               className="code"
+              autoFocus={code !== ""}
               autoComplete="off"
               autoCapitalize="none"
               autoCorrect="off"
@@ -138,16 +157,18 @@ export function Login({ invite, onLogin, onCancel }: Props) {
           )}
         </form>
       ) : (
-        <section className="card">
+        <section className="card" ref={picker} tabIndex={-1} role="group" aria-labelledby="household who">
           <header>
-            <h2>{home.name}</h2>
+            <h2 id="household">{home.name}</h2>
             <button type="button" className="link" onClick={back}>
               {onCancel ? "Cancel" : "Other code"}
             </button>
           </header>
           {home.members.length > 0 && (
             <>
-              <p className="muted small">Who are you?</p>
+              <p id="who" className="muted small">
+                Who are you?
+              </p>
               <ul className="people">
                 {home.members.map((member) => (
                   <li key={member}>

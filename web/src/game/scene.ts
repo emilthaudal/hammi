@@ -316,7 +316,8 @@ export class Scene {
 
     let r = this.reaction;
     if (r && t - r.start > r.dur) r = this.reaction = null;
-    const e = r ? t - r.start : 0;
+    // A frame can carry a time from just before the tap that started the reaction.
+    const e = r ? Math.max(0, t - r.start) : 0;
 
     if (p.stage === "egg") return this.drawEgg(f, p, t, r?.kind === "egg");
     if (r?.kind === "hatch" && e < 1600) return this.drawEgg(f, p, t, true, true);

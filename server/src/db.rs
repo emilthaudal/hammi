@@ -143,6 +143,12 @@ impl World {
         Ok(())
     }
 
+    /// Whether a pet of this household has moved to the Meadow.
+    pub async fn has_meadow(&mut self) -> Result<bool> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM pets WHERE household_id = $1 AND moved_to_meadow_at IS NOT NULL)";
+        Ok(sqlx::query_scalar(sql).bind(self.household_id).fetch_one(&mut *self.tx).await?)
+    }
+
     /// Move the pet to the Meadow for good and carry on with a new egg.
     pub async fn move_to_meadow(&mut self, who: &str, egg_name: String) -> Result<()> {
         self.add_event(self.now, who, &format!("{who} walked {} to the Meadow 🌼", self.pet.name)).await?;
@@ -293,10 +299,11 @@ pub async fn pets(pool: &PgPool, household_id: i64) -> Result<Vec<(i64, Json<Pet
     Ok(sqlx::query_as(sql).bind(household_id).fetch_all(pool).await?)
 }
 
-/// The whole diary of a pet in the Meadow, newest first. Empty for any other pet.
+/// The newest 500 diary lines of a pet in the Meadow, newest first. Empty for any other pet.
 pub async fn meadow_diary(db: impl PgExecutor<'_>, household_id: i64, pet_id: i64) -> Result<Vec<Event>> {
     let sql = "SELECT e.at, e.who, e.text FROM events e JOIN pets p ON p.id = e.pet_id
-               WHERE p.household_id = $1 AND p.id = $2 AND p.moved_to_meadow_at IS NOT NULL ORDER BY e.id DESC";
+               WHERE p.household_id = $1 AND p.id = $2 AND p.moved_to_meadow_at IS NOT NULL
+               ORDER BY e.id DESC LIMIT 500";
     Ok(sqlx::query_as(sql).bind(household_id).bind(pet_id).fetch_all(db).await?)
 }
 

@@ -32,12 +32,12 @@ If `LEGACY_SQLITE_PATH` (or `DATABASE_PATH`) is set, the pet and everything arou
 A household has a **code** and an **invite link**, no email or passwords. Whoever has the code can see the members' names, sign in as any of them or add a new one. Signing in gives a long-lived token; the name appears in the diary.
 
 - **Codes** are 8 random characters shown as `XXXX-XXXX`, without the look-alikes 0/O and 1/I/L. Capitals, dashes and spaces don't matter when typing one. The first household keeps `HAMMI_PASSCODE` as its code, which has to match exactly.
-- **Invite link:** `https://<host>/#join=<code>`. The fragment never reaches the server or its logs, and the app removes it from the address bar. Someone who is already in another household is asked before moving, and a device that gets notifications then gets them from the new household.
+- **Invite link:** `https://<host>/#join=<code>`. The fragment never reaches the server or its logs, and the app removes it from the address bar. Someone who is already in another household is asked before moving, and a device that gets notifications then gets them from the new household. The app tells the server again each time it opens, and Settings says so when that fails.
 - **Settings** shows the code, shares the link and lets any member rename the household. On iPhone the Home Screen app may not share Safari's login, so Settings says it may ask for the code once.
 
-**Wrong codes** are limited in memory, per 10 minutes: 10 from one address (an IPv6 /48 counts as one) and 300 from everyone together. After that the answer is 429, also for a right code. Right codes don't count, everyone who is signed in is unaffected, and the shared limit doesn't apply to addresses where someone signed in has used the app since the server started, so an attack from elsewhere doesn't lock a family out at home. Someone new, somewhere new, may have to wait it out. Every wrong code gets the same answer from the same single query.
+**Wrong codes** are limited in memory, per 10 minutes: 10 from one address (an IPv6 /48 counts as one) and 300 from everyone together. After that the answer is 429, also for a right code. Right codes don't count, and everyone who is signed in is unaffected. An address where someone signed in has used the app since the server started gets 60 instead, whatever the others do, so neither an attack from elsewhere nor a guessing neighbour easily locks a family out at home. Someone new, somewhere new, may have to wait it out. Every wrong code gets the same answer from the same single query.
 
-The address is `X-Real-IP` and nothing else. Railway's edge overwrites it on every request, and takes it from `CF-Connecting-IP` only when Cloudflare's own (IPv4) addresses connect. `CF-Connecting-IP` itself reaches the server unchecked, so anyone who goes around Cloudflare can forge it. If `X-Real-IP` ever were forgeable, the shared limit still holds.
+The address is `X-Real-IP` and nothing else. Railway's edge overwrites it on every request, and takes it from `CF-Connecting-IP` only when Cloudflare's own (IPv4) addresses connect. `CF-Connecting-IP` itself reaches the server unchecked, so anyone who goes around Cloudflare can forge it. If `X-Real-IP` ever were forgeable, the shared limit still holds. An `X-Real-IP` inside [Cloudflare's own ranges](https://www.cloudflare.com/ips) can be any number of visitors, so only the shared limit applies to it.
 
 ### New households
 
@@ -46,9 +46,10 @@ Run in the deployed container (`railway ssh`), after the server has started once
 ```
 hammi-server new-household "<name>" [--tz Europe/Copenhagen]   makes a household with a new egg, prints its code and invite link
 hammi-server households                                        lists id, name, number of members and creation date, never codes
+hammi-server new-code <household id>                           replaces the household's code, prints the new one and its link
 ```
 
-The egg starts hatching at the household's first sign-in. Codes, tokens and names are never logged.
+The egg starts hatching at the household's first sign-in. A new code stops the old one and its invite links from working, also `HAMMI_PASSCODE` for the first household; everyone signed in stays signed in. Codes, tokens and names are never logged.
 
 ## Pet state
 
@@ -129,17 +130,17 @@ When a pet is the household's first of its form, each phone that opens the app b
 
 The diary line ("A new egg turned up beside Hammi 🥚") and the push come from crossing 14 days within a tick step, not from anything stored, so a pet that was already older when this shipped gets the egg without either.
 
-**Accepting** takes a name (1–16 characters, nothing filled in) and a confirm step that names the pet that moves, because it moves for the whole household. One transaction, under the pet row's lock, sets `moved_to_meadow_at`, inserts the new pet and writes a diary line for both. The new egg counts as found, so it hatches after 5 minutes. `POST /api/egg` names the pet it is about: of two people accepting at once, the second gets a friendly 409 and sees the new egg.
+**Accepting** takes a name (1–16 characters, nothing filled in) and a confirm step that names the pet that moves, because it moves for the whole household. One transaction, under the pet row's lock, sets `moved_to_meadow_at`, inserts the new pet and writes a diary line for both. The new egg counts as found, so it hatches after 5 minutes. On the confirm step only a press that began at least 600 ms after it appeared counts, so a double tap on Continue or holding Enter can't move the pet. `POST /api/egg` names the pet it is about: of two people accepting at once, the second gets a friendly 409 and sees the new egg.
 
 **The farewell.** Every phone that has the app open sees the old pet hop, walk off to the right as the Meadow slides in, and then the new egg. About 6 seconds, happy rather than sad. With reduced motion the pet stands still beside a heart instead.
 
-**The Meadow** opens from the flower in the top left corner. Pets there are frozen: never ticked, no needs, no notifications, always happy, and nothing changes or deletes them. Cuddles only add diary lines (merged as usual), and their diary is never trimmed. The scene is a wider LCD that scrolls sideways once it is crowded, with pets at three depths pottering about; from 21 to 7 by the device's clock they sleep in the grass. Tapping a pet, or its name below, shows its form, colour, dates, age when it moved, favourite food if known, a Cuddle button and its diary.
+**The Meadow** opens from the flower in the top left corner. Pets there are frozen: never ticked, no needs, no notifications, always happy, and nothing changes or deletes them. Cuddles only add diary lines (merged as usual), and their diary is never trimmed (the app shows its newest 500 lines). The scene is a wider LCD that scrolls sideways once it is crowded, with pets at three depths pottering about; from 21 to 7 by the device's clock they sleep in the grass. Tapping a pet, or its name below, shows its form, colour, dates, age when it moved, favourite food if known, a Cuddle button and its diary.
 
 **What carries over:** the treasure box, and the daily gift, which stays one per member per day even with a new pet. Birthdays, special days, wishes and notifications follow the current pet.
 
 ## Actions
 
-All actions are `POST /api/action` with `{ "type": ..., ... }`. `pet` is the id of the pet the action is meant for; if that one has moved to the Meadow the answer is 409 and the new egg is left alone. Without `pet` (older versions of the app) the action goes to the current pet. Each returns the new state plus a `reaction` the client animates.
+All actions are `POST /api/action` with `{ "type": ..., ... }`. `pet` is the id of the pet the action is meant for; if that one has moved to the Meadow the answer is 409 and the new egg is left alone. Without `pet` (older versions of the app) the action goes to the current pet as long as no pet of the household has moved to the Meadow; after that it is 409 too, so an old app never touches a pet it doesn't know about. Reopening it loads the new version. Each returns the new state plus a `reaction` the client animates.
 
 | `type` | Effect | Reactions | Allowed while asleep |
 |---|---|---|---|
@@ -229,10 +230,10 @@ POST   /api/action          { type, pet?, won?, game?, food? } → { state: PetV
 POST   /api/gift            → { item, isNew, state: PetView }          409 if already claimed today
 GET    /api/album           → { pets: { id, name, form, secretForm, fur, hatchedAt, movedAt, favouriteFood }[] }  every hatched pet, first one first; movedAt is null for the one at home
 GET    /api/treasures       → { items: { item, count, firstFoundBy, firstFoundAt }[] }  found items only
-POST   /api/rename          { name, pet? } → PetView                   1–16 chars; 409 as for action
+POST   /api/rename          { name, pet? } → PetView                   1–16 chars, not only invisible ones; 409 as for action
 POST   /api/egg             { pet, name } → PetView                    `pet` moves to the Meadow; 409 if it already has, or no egg is offered
 GET    /api/meadow          → { pets }  the same as in the album, but only those in the Meadow
-GET    /api/meadow/{id}     → { events }                               the whole diary, newest first
+GET    /api/meadow/{id}     → { events }                               the newest 500 diary lines, newest first
 POST   /api/meadow/{id}/cuddle → { events }                            404 if this household has no such pet there
 GET    /api/push/key        → { publicKey }                            VAPID public key, base64url
 POST   /api/push/subscribe  PushSubscription JSON (endpoint, keys.p256dh, keys.auth) → 204
@@ -267,6 +268,14 @@ type PetView = {
   eggOffered: boolean;        // a new egg is waiting
 };
 ```
+
+A request to `/api` that takes longer than 30 s is answered with 503.
+
+## HTTP
+
+The server serves the built web app too. Vite's hashed files under `/assets` are cached for ever (`immutable`), and a missing one is a 404. Every other static path is `no-cache`, and a path that isn't a file gets `index.html`. Text responses over 1 KB are compressed, images are not. Every response has `nosniff`, `Referrer-Policy: no-referrer` and a `Content-Security-Policy` that only allows the app's own origin and no framing.
+
+The service worker keeps the last page and its assets for offline use. It serves hashed assets from that cache without asking the server again, and drops those of older builds when it sees a new page.
 
 ## Configuration
 

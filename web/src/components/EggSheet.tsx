@@ -1,4 +1,7 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { Sheet } from "./Sheet";
+
+const READ_MS = 600;
 
 type Props = {
   petName: string;
@@ -15,29 +18,53 @@ export function EggSheet({ petName, onAccept, onClose }: Props) {
   const [error, setError] = useState<string | null>(null);
   const eggName = name.trim();
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  // Moving can't be undone, so a double tap on Continue, or holding Enter, must not answer the next question.
+  // Only a press that began a moment after it appeared counts.
+  const askedAt = useRef(0);
+  const pressedAt = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    askedAt.current = performance.now();
+    pressedAt.current = null;
+  }, [confirming]);
+  // A screen reader can click without any press before it.
+  const deliberate = () => (pressedAt.current ?? performance.now()) - askedAt.current >= READ_MS;
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!confirming) return setConfirming(true);
+    if (!deliberate()) return;
     setBusy(true);
-    setError(await onAccept(eggName));
+    const refused = await onAccept(eggName);
     setBusy(false);
+    setError(refused);
+    if (refused) setConfirming(false);
   };
 
   const notYet = (
-    <button type="button" className="btn secondary wide" onClick={onClose}>
+    <button
+      type="button"
+      className="btn secondary wide"
+      autoFocus={confirming}
+      onClick={() => {
+        if (!confirming || deliberate()) onClose();
+      }}
+    >
       Not yet
     </button>
   );
 
   return (
-    <div className="overlay" role="dialog" aria-modal="true" aria-labelledby="egg-title" onClick={onClose}>
-      <form className="card dialog" onClick={(e) => e.stopPropagation()} onSubmit={submit}>
+    <Sheet labelledBy="egg-title" className="dialog" onClose={onClose}>
+      <form
+        onSubmit={submit}
+        onPointerDownCapture={() => {
+          pressedAt.current = performance.now();
+        }}
+        onKeyDownCapture={(e) => {
+          if (!e.repeat) pressedAt.current = performance.now();
+          else if (e.key === "Enter") e.preventDefault();
+        }}
+      >
         {confirming ? (
           <>
             <h2 id="egg-title">Move {petName} to the Meadow?</h2>
@@ -71,13 +98,12 @@ export function EggSheet({ petName, onAccept, onClose }: Props) {
             {error}
           </p>
         )}
-        {/* In this order, a double tap on Continue lands on "Not yet". */}
         {confirming && notYet}
         <button key={String(confirming)} type="submit" className="btn wide" disabled={!eggName || busy}>
           {confirming ? `Yes, move ${petName}` : "Continue"}
         </button>
         {!confirming && notYet}
       </form>
-    </div>
+    </Sheet>
   );
 }
