@@ -437,7 +437,7 @@ export class Scene {
   private stroll(c: Critter, t: number): boolean {
     const goal = Math.min(c.max, Math.max(c.min, c.x));
     if (reducedMotion()) c.x = goal;
-    else if (goal === c.x && c.min === c.max) Object.assign(c, { doing: "pause", until: 0, dir: -1 });
+    else if (goal === c.x && c.min === c.max && c === this.mate) Object.assign(c, { doing: "pause", until: 0, dir: -1 });
     else if (goal === c.x) live(c, t, false);
     else {
       Object.assign(c, { doing: "walk", until: 0, dir: goal < c.x ? -1 : 1 });
