@@ -23,8 +23,8 @@ export const GROUND = 31; // sprites stand with their last row on y = 30
 export const HOP = [0, -1, -2, -3, -3, -2, -1, 0];
 
 /** Someone from the Meadow has no `stage`: they are all grown up. */
-export function bodyFor(p: Pick<PetView, "form" | "secretForm" | "fur" | "patch"> & { stage?: Stage }): S.Body {
-  return !p.stage || p.stage === "adult" ? S.adultBody(p) : S.coat(p.stage === "kid" ? "kid" : "baby", p.fur, p.patch);
+export function bodyFor(p: Pick<PetView, "form" | "secretForm" | "fur" | "patch" | "greyPatch"> & { stage?: Stage }): S.Body {
+  return !p.stage || p.stage === "adult" ? S.adultBody(p) : S.coat(p.stage === "kid" ? "kid" : "baby", p.fur, S.patchOf(p));
 }
 
 /** Celebration hat first, then seasonal hats from the device's local date. */
@@ -48,6 +48,8 @@ export function composeHammi(body: S.Body, frame: number, expr: Expr, look = 0):
   const bottom = f.eyeY + f.eyeH - 1;
   const eyes = [f.eyeL + look, 2 * f.cx - f.eyeL - (w - 1) + look];
 
+  // A half-closed lid is fur, where there is a colour.
+  const lid = body.fur === undefined ? 1 : body.fur + 1;
   const shape = f.sleepy && expr === "normal" ? "content" : expr;
   eyes.forEach((x, side) => {
     const outer = side === 0 ? x - 1 : x + w;
@@ -75,9 +77,9 @@ export function composeHammi(body: S.Body, frame: number, expr: Expr, look = 0):
         put(b, x + w, bottom - 1, 2);
         break;
       case "drowsy":
-        // Half-closed: a grey lid over the top of the eye.
+        // Half-closed: a lid over the top of the eye.
         for (let y = top; y <= bottom; y++)
-          for (let i = 0; i < w; i++) put(b, x + i, y, y < top + Math.ceil(f.eyeH / 2) ? 1 : 2);
+          for (let i = 0; i < w; i++) put(b, x + i, y, y < top + Math.ceil(f.eyeH / 2) ? lid : 2);
         break;
       default:
         for (let y = top; y <= bottom; y++) row(y);

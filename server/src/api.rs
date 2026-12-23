@@ -114,6 +114,8 @@ pub struct PetView {
     fur: Option<Fur>,
     /// What it has from someone in the Meadow, once it shows: a patch in this colour, or the habit of this form.
     patch: Option<Fur>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    grey_patch: bool,
     habit: Option<Form>,
     hatches_at: Option<DateTime<Utc>>,
     age_days: f64,
@@ -182,6 +184,7 @@ async fn view(w: &mut World, member_id: i64) -> ApiResult<PetView> {
         secret_form: p.secret_form,
         fur: p.fur.filter(|_| p.stage != Stage::Egg),
         patch: p.patch(),
+        grey_patch: p.grey_patch(),
         habit: p.habit(),
         hatches_at: p.hatches_at(),
         age_days: p.hatched_at.map_or(0.0, |h| (now - h).num_seconds().max(0) as f64 / 86_400.0),
@@ -571,6 +574,8 @@ struct PetCard {
     secret_form: Option<SecretForm>,
     fur: Option<Fur>,
     patch: Option<Fur>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    grey_patch: bool,
     hatched_at: DateTime<Utc>,
     moved_at: Option<DateTime<Utc>>,
     favourite_food: Option<Food>,
@@ -591,6 +596,7 @@ fn pet_card(id: i64, p: Pet, moved_at: Option<DateTime<Utc>>) -> Option<PetCard>
     Some(PetCard {
         id,
         patch: p.patch(),
+        grey_patch: p.grey_patch(),
         name: p.name,
         form: p.form,
         secret_form: p.secret_form,

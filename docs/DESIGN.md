@@ -152,22 +152,25 @@ The game never explains these rules. How to play says that a few forms are secre
 
 ### Fur colours
 
-Every new egg has a `fur`, picked by the server when the egg is laid and kept for life. It shows from hatching; until then the API says null, so that it stays a surprise. Each colour has its own markings besides its tint, so they can be told apart without seeing colour.
+Every new egg has a `fur`, picked by the server when the egg is laid and kept for life. It shows from hatching; until then the API says null, so that it stays a surprise.
 
-| `fur` | Chance | Markings |
+A colour fills the whole body in soft pastels: a coat, darker ears and brow, and pink cheeks on both sides of the face. Cheeks never cover the eyes or mouth, and go below `curious`'s glasses. Honey, snow and cocoa are alike in markings and differ in how light they are; the others have markings of their own, so no two differ by hue alone. With the lights off, and in the Meadow at night, each colour has a dim shade of itself, darker than the light outline and face. A hug's arm has the colour of its own pet.
+
+| `fur` | Chance | Look |
 |---|---|---|
-| `honey` | 26% | golden, where the original look is grey |
-| `snow` | 22% | white all over |
-| `cocoa` | 22% | brown with a light face and tummy |
-| `marmalade` | 18% | orange with stripes at the sides |
-| `cookie` | 8% | dark ears, blue-grey round the eyes and on the tummy |
-| `midnight` | 4% | night blue with a light face and little stars |
+| `honey` | 25% | butter yellow |
+| `snow` | 22% | white |
+| `cocoa` | 22% | milk brown |
+| `marmalade` | 18% | apricot with stripes at the sides |
+| `cookie` | 8% | cream with brown-grey ears, rings round the eyes and a dipped bottom |
+| `midnight` | 4% | periwinkle blue with little stars |
+| null | 1% | the original look, see below |
 
-Pets from before the colours have none and keep the original look, without a tint; the album counts them as `honey`. An app that doesn't know a colour also shows the original look. What the secret forms wear has colours of its own: pink petals, a lavender nightcap, a red scarf and a red cape.
+**The original look** is what every pet had before the colours: no tint and no cheeks, pixel for pixel. Those pets have no `fur`, and one egg in a hundred gets none either. It is stored as null, not as a colour of its own, so that older versions of the server can still read the pet. An app that doesn't know a colour also shows the original look. What pets wear has colours of its own, whatever the fur: pink petals, a lavender nightcap, a red scarf and a red cape.
 
 ### The album
 
-The album belongs to the household and shows every form and colour it has raised, with a hint and only a silhouette for the rest. It opens from the diary, next to the treasure box. Nothing is stored for it: it is worked out from the household's pets, at home and in the Meadow. A form counts once a pet has grown into it, a colour once the pet has hatched. A pet with a `secretForm` counts for that one only. Tapping a found one shows who it was.
+The album belongs to the household and shows every form and colour it has raised, with a hint and only a silhouette for the rest. The original look has its own tile, `Original` ("The very first of its kind"), and pets without a `fur` count there. It opens from the diary, next to the treasure box. Nothing is stored for it: it is worked out from the household's pets, at home and in the Meadow. A form counts once a pet has grown into it, a colour once the pet has hatched. A pet with a `secretForm` counts for that one only. Tapping a found one shows who it was.
 
 When a pet is the household's first of its form, each phone that opens the app before it is 7 days old plays the growing-up hop once, with a line that links to the album. There is no push about it.
 
@@ -192,10 +195,10 @@ An egg laid when a pet moves to the Meadow has a 60% chance of taking after some
 | Trait | When the elder has it | Shows |
 |---|---|---|
 | the same favourite food | it was found out | the line when the favourite is discovered ends in "just like Stella's!" |
-| a patch in the elder's colour over one ear (`patch`) | the egg has another colour | from hatching, with a diary line |
+| a patch in the elder's colour over one ear (`patch`), in the colour of its ears; the original grey from an elder without a `fur` | the egg has another colour | from hatching, with a diary line |
 | the habit of the elder's `form` (`habit`): stuffs its cheeks, makes a little dash, washes its face, blows a heart | it grew up | from kid on, with a diary line; now and then on the LCD |
 
-One of those that apply is picked, all equally likely. It is told once, in that one line. Until it shows, the API says null. The egg's own `fur` is picked as always, and a patch doesn't count in the album, so rare colours stay rare. Eggs and pets from before this have no trait, and the first egg of a household has nobody to take after.
+One of those that apply is picked, all equally likely. It is told once, in that one line. Until it shows, the API says null. A grey patch is stored as `honey` with `grey: true` beside it, which older versions of the server can read; the API then says `greyPatch: true`. An older app doesn't know that and draws a honey patch. The egg's own `fur` is picked as always, and a patch doesn't count in the album, so rare colours stay rare. Eggs and pets from before this have no trait, and the first egg of a household has nobody to take after.
 
 ### Visitors
 
@@ -344,8 +347,9 @@ type PetView = {
   stage: "egg" | "baby" | "kid" | "adult";
   form: "chonky" | "zoomy" | "fluffy" | "snuggly" | null;
   secretForm: "blossom" | "dreamy" | "curious" | "starry" | null; // shown instead of form
-  fur: "honey" | "snow" | "cocoa" | "marmalade" | "cookie" | "midnight" | null; // null in an egg and in pets from before the colours
+  fur: "honey" | "snow" | "cocoa" | "marmalade" | "cookie" | "midnight" | null; // null in an egg and for the original look
   patch: (a fur) | null;      // see Family traits, once it shows
+  greyPatch?: true;           // the patch is the original grey, also on album and meadow pets and visitors
   habit: (a form) | null;
   hatchesAt: string | null;   // ISO 8601, only while egg
   ageDays: number;            // days since hatching, fractional
