@@ -324,8 +324,16 @@ struct GiftRes {
     state: PetView,
 }
 
-async fn gift(State(s): State<Shared>, who: Member) -> ApiResult<Json<GiftRes>> {
+#[derive(Deserialize)]
+struct GiftReq {
+    /// As in `ActionReq`.
+    pet: Option<i64>,
+}
+
+/// Older versions of the app send no body at all.
+async fn gift(State(s): State<Shared>, who: Member, req: Option<Json<GiftReq>>) -> ApiResult<Json<GiftRes>> {
     let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
+    check_pet(&mut w, req.and_then(|Json(r)| r.pet)).await?;
     if w.pet.stage == Stage::Egg {
         return Err(conflict(format!("{} hasn't hatched yet", w.pet.name)));
     }

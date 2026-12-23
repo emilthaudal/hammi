@@ -92,7 +92,7 @@ Adult `form` is picked from what kind of care Hammi got (counters accumulated fr
 
 The diary line ("A new egg turned up beside Hammi 🥚") and the push come from crossing 14 days within a tick step, not from anything stored, so a pet that was already older when this shipped gets the egg without either.
 
-**Accepting** takes a name (1–16 characters, nothing filled in) and a confirm step that names the pet that moves, because it moves for the whole household. One transaction, under the pet row's lock, sets `moved_to_meadow_at`, inserts the new pet and writes a diary line for both. The new egg counts as found, so it hatches after 5 minutes. On the confirm step only a press that began at least 600 ms after it appeared counts, so a double tap on Continue or holding Enter can't move the pet. `POST /api/egg` names the pet it is about: of two people accepting at once, the second gets a friendly 409 and sees the new egg.
+**Accepting** takes a name (1–16 characters, nothing filled in) and a confirm step that names the pet that moves, because it moves for the whole household. One transaction, under the pet row's lock, sets `moved_to_meadow_at`, inserts the new pet and writes a diary line for both. The new egg counts as found, so it hatches after 5 minutes. On the confirm step only a press that began at least 600 ms after it appeared counts, and a press that came too soon starts the wait again, so tapping on after Continue or holding Enter can't move the pet. Both steps share the same rows, so the sheet keeps its size: "Not yet" takes the place of Continue, and "Yes" is never where Continue was. If the answer to accepting gets lost, the app looks up the state and shows the farewell if the pet did move. `POST /api/egg` names the pet it is about: of two people accepting at once, the second gets a friendly 409 and sees the new egg.
 
 **The farewell.** Every phone that has the app open sees the old pet hop, walk off to the right as the Meadow slides in, and then the new egg. About 6 seconds, happy rather than sad. With reduced motion the pet stands still beside a heart instead.
 
@@ -153,7 +153,7 @@ All run on the client and report a score of 0–5 as `won`. Choosing Play opens 
 
 **Wishes.** While Hammi is awake between 09:00 and 20:00 local and has no wish, each minute there is a 1-in-240 chance (about one wish every four hours) that it starts wishing for one of: `meal` (only if fullness < 80), `snack`, `play` (only if energy > 20), `clean` (only if poops > 0), `pet`. A wish lasts 2 hours, then fades with no penalty. Doing the wished-for action (with a non-refused reaction) grants it: extra fun +15, reaction `delighted` instead of the normal one, and a diary line "Emil granted Hammi's wish for a snack".
 
-**Daily gift.** Once per local day per member, Hammi has found something. `POST /api/gift` claims it: the server picks one of 16 treasures (`acorn`, `sunflower`, `pebble`, `clover`, `feather`, `button`, `shell`, `ribbon`, `star`, `key`, `berry`, `leaf`, `marble`, `bell`, `heartstone`, `crown`). `crown` is rare (2%); otherwise items not yet in the treasure box are favoured (70% when any remain). The treasure box is shared by the household.
+**Daily gift.** Once per local day per member, Hammi has found something. `POST /api/gift` claims it, with the same `pet` rule as actions: the server picks one of 16 treasures (`acorn`, `sunflower`, `pebble`, `clover`, `feather`, `button`, `shell`, `ribbon`, `star`, `key`, `berry`, `leaf`, `marble`, `bell`, `heartstone`, `crown`). `crown` is rare (2%); otherwise items not yet in the treasure box are favoured (70% when any remain). The treasure box is shared by the household.
 
 **Birthdays.** Every 7 days after hatching Hammi has a birthday: a diary line, a milestone push ("Hammi is 2 weeks old today! 🎂") and `celebration` is set for that local day.
 
@@ -189,7 +189,7 @@ GET    /api/household       → { name, code }
 POST   /api/household       { name } → { name, code }                  renames the household, 1–32 chars
 GET    /api/state           → PetView
 POST   /api/action          { type, pet?, won?, game?, food? } → { state: PetView, reaction }  409 if `pet` has moved to the Meadow
-POST   /api/gift            → { item, isNew, state: PetView }          409 if already claimed today
+POST   /api/gift            { pet? } → { item, isNew, state: PetView } 409 if already claimed today, or as for action
 GET    /api/treasures       → { items: { item, count, firstFoundBy, firstFoundAt }[] }  found items only
 POST   /api/rename          { name, pet? } → PetView                   1–16 chars, not only invisible ones; 409 as for action
 POST   /api/egg             { pet, name } → PetView                    `pet` moves to the Meadow; 409 if it already has, or no egg is offered
