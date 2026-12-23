@@ -387,7 +387,12 @@ async fn start(State(s): State<Shared>, headers: HeaderMap, Json(req): Json<Star
 }
 
 async fn get_state(State(s): State<Shared>, who: Member) -> ApiResult<Json<PetView>> {
-    let mut w = open_world(&s, who.household_id).await?;
+    // Also for a look, so that an answer from before someone's action is never sent after the action's own.
+    let _turn = turn(&s, who.household_id).await?;
+    if let Some(mut w) = World::look(&s.pool, &s.clock, who.household_id).await? {
+        return Ok(Json(view(&mut w, who.id).await?));
+    }
+    let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
     let state = view(&mut w, who.id).await?;
     w.commit().await?;
     Ok(Json(state))

@@ -191,6 +191,10 @@ async fn ticker(state: Shared) {
 async fn tick(state: Shared, household_id: i64) -> Result<()> {
     let mut w = World::open(&state.pool, &state.clock, household_id).await?;
     let notes = w.notify.due(&w.pet, w.now, w.tz);
+    if notes.is_empty() && !w.news {
+        // A crash may lose this save: the next tick works out the same again. So nobody has to wait for a slow disk.
+        sqlx::query("SET LOCAL synchronous_commit = off").execute(&mut *w.tx).await?;
+    }
     // Commit what is about to be sent before sending it, so another server never sends it too.
     w.commit().await?;
     if !notes.is_empty() {
