@@ -19,7 +19,7 @@ Deployed as one Railway service from the root `Dockerfile`, plus a Postgres data
 
 ### Data
 
-The schema is in `server/migrations` and is applied at startup. A **household** has a name, a `code`, a time zone and special days. **Members** are the names people signed in with; a name that differs only in capitals or surrounding spaces is the same member. ("Emil" and "emil" from the SQLite days are still two: the exact spelling wins.) **Sessions** store only the sha256 of the token. A household has one active **pet**: the simulation state is JSON, and its **events** (the diary) are trimmed to the newest 200. Pets with `moved_to_meadow_at` set live in the Meadow (see New eggs and the Meadow); a partial unique index allows only one without it per household. **Gifts** belong to a member; **treasures**, **decorations** and **push subscriptions** to the household. Every query is limited to the caller's household.
+The schema is in `server/migrations` and is applied at startup. A **household** has a name, a `code`, a `start_key`, a time zone and special days. **Members** are the names people signed in with; a name that differs only in capitals or surrounding spaces is the same member. ("Emil" and "emil" from the SQLite days are still two: the exact spelling wins.) **Sessions** store only the sha256 of the token. A household has one active **pet**: the simulation state is JSON, and its **events** (the diary) are trimmed to the newest 200. Pets with `moved_to_meadow_at` set live in the Meadow (see New eggs and the Meadow); a partial unique index allows only one without it per household. **Gifts** belong to a member; **treasures**, **decorations** and **push subscriptions** to the household. Every query is limited to the caller's household.
 
 ### First start
 
@@ -39,17 +39,28 @@ A household has a **code** and an **invite link**, no email or passwords. Whoeve
 
 The address is `X-Real-IP` and nothing else. Railway's edge overwrites it on every request, and takes it from `CF-Connecting-IP` only when Cloudflare's own (IPv4) addresses connect. `CF-Connecting-IP` itself reaches the server unchecked, so anyone who goes around Cloudflare can forge it. If `X-Real-IP` ever were forgeable, the shared limit still holds. An `X-Real-IP` inside [Cloudflare's own ranges](https://www.cloudflare.com/ips) can be any number of visitors, so only the shared limit applies to it.
 
-### New households
+### Starting a household
+
+Anyone can give someone else a hamster of their own. Next to the invite, Settings shares a **start link**, `https://<host>/#start=<key>`. The invite is for looking after this pet together; the start link is for a new household with a new egg.
+
+- **The key** is a random secret of its own (122 bits), one per household and never its code. It opens nothing in the household it came from, and no answer says whose it is. Only members get to see it. A new household has its own, so it can be passed on. Like a code, it leaves the address bar at once and is never logged.
+- **The screen** asks for the household's name, the visitor's name and the egg's name, and goes straight to the game. The egg counts as found, so it hatches after 5 minutes. A line below the device says that the code and invite link are in Settings, until Settings has been opened. The time zone is the browser's; one the server doesn't know becomes `Europe/Copenhagen`.
+- **Someone already logged in** is asked first, with the code to come back, as with an invite. Until the new household is made, cancelling changes nothing.
+- **One transaction** makes the household, egg, member, login and diary line. The app picks the login token itself and sends the same one on every try, so a double tap, or a retry after a lost answer, gets the household that was already made.
+- **Limits:** 10 new households in 24 hours with one key and 30 with all keys together, counted in the database (`started_with` is the key that was used). After that the answer is a friendly 429. Those from `new-household` don't count. Wrong keys count as wrong codes, see above.
+- **Stopping a leaked link:** `new-code` replaces the key together with the code. Households already started with it stay, and so do their own links.
+
+### Admin commands
 
 Run in the deployed container (`railway ssh`), after the server has started once:
 
 ```
 hammi-server new-household "<name>" [--tz Europe/Copenhagen]   makes a household with a new egg, prints its code and invite link
 hammi-server households                                        lists id, name, number of members and creation date, never codes
-hammi-server new-code <household id>                           replaces the household's code, prints the new one and its link
+hammi-server new-code <household id>                           replaces the household's code and start key, prints the new code and its link
 ```
 
-The egg starts hatching at the household's first sign-in. A new code stops the old one and its invite links from working, also `HAMMI_PASSCODE` for the first household; everyone signed in stays signed in. Codes, tokens and names are never logged.
+The egg starts hatching at the household's first sign-in. A new code stops the old one, its invite links and the household's start link from working, also `HAMMI_PASSCODE` for the first household; everyone signed in stays signed in. Codes, keys, tokens and names are never logged.
 
 ## Pet state
 
@@ -248,13 +259,14 @@ Milestone pushes (hatched, grew, birthday, new egg, special day) are queued thro
 
 ## API
 
-All `/api/*` routes except `code`, `login`, `health` and `push/key` require `Authorization: Bearer <token>`. JSON field names are camelCase.
+All `/api/*` routes except `code`, `login`, `start`, `health` and `push/key` require `Authorization: Bearer <token>`. JSON field names are camelCase.
 
 ```
 POST   /api/code            { code } → { name, code, members: string[] }   the household; 401 on a wrong code, 429 after too many
 POST   /api/login           { passcode, name } → { token, name }      `passcode` is the code; 401 and 429 as above
-GET    /api/household       → { name, code }
-POST   /api/household       { name } → { name, code }                  renames the household, 1–32 chars
+POST   /api/start           { key, token, household, name, egg, tz } → { token, name }  makes a household and logs in with `token`, 32 random bytes in hex from the app; the same one again makes nothing new. 401 on a wrong key, 429 after too many wrong ones or too many new households
+GET    /api/household       → { name, code, startKey }
+POST   /api/household       { name } → { name, code, startKey }                  renames the household, 1–32 chars
 GET    /api/state           → PetView
 POST   /api/action          { type, pet?, won?, game?, food? } → { state: PetView, reaction }  409 if `pet` has moved to the Meadow
 POST   /api/gift            { pet?, known? } → { item, isNew, state: PetView } 409 if already claimed today, or as for action

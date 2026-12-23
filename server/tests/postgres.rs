@@ -619,8 +619,12 @@ async fn households_cannot_see_or_change_each_other() {
 
     server.login("a", "Ada").await;
     server.post(&a, "household", json!({ "name": "Ada's house" })).await;
-    assert_eq!(server.get(&a, "household").await, json!({ "name": "Ada's house", "code": "a" }));
-    assert_eq!(server.get(&b, "household").await, json!({ "name": "Home", "code": "b" }));
+    let home = async |token: &str| server.get(token, "household").await;
+    let start_key = async |code: &str| -> String {
+        sqlx::query_scalar("SELECT start_key FROM households WHERE code = $1").bind(code).fetch_one(&pg).await.unwrap()
+    };
+    assert_eq!(home(&a).await, json!({ "name": "Ada's house", "code": "a", "startKey": start_key("a").await }));
+    assert_eq!(home(&b).await, json!({ "name": "Home", "code": "b", "startKey": start_key("b").await }));
     let members = async |code: &str| server.post("", "code", json!({ "code": code })).await.1["members"].clone();
     assert_eq!((members("a").await, members("b").await), (json!(["Emil", "Ada"]), json!(["Emil"])));
     assert_eq!(server.post("nonsense", "household", json!({ "name": "Mine" })).await.0, 401);
@@ -1020,6 +1024,7 @@ async fn a_database_from_before_visitors_loads_unchanged() {
     let household = add_household(&pg, "a", &old).await;
     sqlx::raw_sql(
         "INSERT INTO members (household_id, name) SELECT id, 'Emil' FROM households;
+         INSERT INTO sessions SELECT sha256('token-from-before'), id FROM members;
          INSERT INTO gifts SELECT id, '2026-05-02', 'acorn' FROM members;
          INSERT INTO treasures SELECT household_id, unnest(ARRAY['acorn', 'crown']), 3, id, '2026-05-02T10:00:00Z' FROM members;",
     )
@@ -1028,19 +1033,19 @@ async fn a_database_from_before_visitors_loads_unchanged() {
     .unwrap();
     let tables = async || -> Value {
         let sql = "SELECT jsonb_build_array((SELECT jsonb_agg(g) FROM gifts g), (SELECT jsonb_agg(t ORDER BY item) FROM treasures t),
-                   (SELECT jsonb_agg(m) FROM members m), (SELECT jsonb_agg(h) FROM households h))";
+                   (SELECT jsonb_agg(m) FROM members m), (SELECT jsonb_agg(to_jsonb(h) - 'start_key' - 'started_with') FROM households h))";
         sqlx::query_scalar(sql).fetch_one(&pg).await.unwrap()
     };
     let before = tables().await;
 
     let server = Server::start(&url, &[]).await;
-    let token = server.login("a", "Emil").await;
-    let state = server.get(&token, "state").await;
+    let token = "token-from-before";
+    let state = server.get(token, "state").await;
     for nothing in ["visitor", "presentFrom", "patch", "habit"] {
         assert_eq!(state[nothing], Value::Null, "{nothing}");
     }
-    assert_eq!(server.post(&token, "present", json!({})).await.0, 409);
-    assert_eq!(server.get(&token, "meadow").await, json!({ "pets": [], "decorations": [] }));
+    assert_eq!(server.post(token, "present", json!({})).await.0, 409);
+    assert_eq!(server.get(token, "meadow").await, json!({ "pets": [], "decorations": [] }));
     let (_, saved, _) = active_pet(&pg, household).await;
     for same in ["name", "created_at", "hatched_at", "form", "care", "favourite_food", "favourite_known", "birthdays"] {
         for (key, value) in old[same].as_object().into_iter().flatten() {
@@ -1055,7 +1060,7 @@ async fn a_database_from_before_visitors_loads_unchanged() {
     // An empty Meadow stays quiet over a long time too.
     let long_ago = json!({ "last_tick": Utc::now() - chrono::Duration::days(40) });
     sqlx::query("UPDATE pets SET pet = pet || $1").bind(long_ago).execute(&pg).await.unwrap();
-    assert_eq!(server.get(&token, "state").await["presentFrom"], Value::Null);
+    assert_eq!(server.get(token, "state").await["presentFrom"], Value::Null);
 }
 
 /// Change some fields of the pet at home.
@@ -1325,8 +1330,10 @@ async fn admin_commands_make_and_list_households() {
     let codes = [renew(rows[1][0]).await, renew(rows[0][0]).await];
     assert_eq!((check(code).await, check("secret-code").await), (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED));
     assert_eq!(server.post("", "code", json!({ "code": codes[0] })).await.1["members"], json!(["Mormor", "Morfar"]));
-    assert_eq!(server.get(&token, "household").await, json!({ "name": "Farmors hus", "code": codes[0] }));
-    assert_eq!(server.get(&first, "household").await, json!({ "name": "Home", "code": codes[1] }));
+    for (token, name, code) in [(&token, "Farmors hus", &codes[0]), (&first, "Home", &codes[1])] {
+        let home = server.get(token, "household").await;
+        assert_eq!((&home["name"], &home["code"]), (&json!(name), &json!(code)));
+    }
     assert!(admin(&url, &["new-code", "999"]).await.unwrap_err().contains("no household 999"));
     for bad in [&["new-code"][..], &["new-code", "Home"]] {
         admin(&url, bad).await.unwrap_err();
@@ -1442,4 +1449,206 @@ async fn wrong_codes_do_not_stop_others_at_a_shared_address() {
         right.spawn(guess("secret-code", "198.51.100.1"));
     }
     assert_eq!(right.join_all().await, [200; 30]);
+}
+
+/// What the app sends to start a household, with a new token.
+fn start_request(key: &str) -> Value {
+    let token = hex::encode(rand::random::<[u8; 32]>());
+    json!({ "key": key, "token": token, "household": "Skovvejen", "name": "Maja", "egg": "Pip", "tz": "America/New_York" })
+}
+
+async fn households(pg: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM households").fetch_one(pg).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_start_link_makes_a_household_of_its_own() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let mine = add_household(&pg, "ABCD-2345", &adult(Utc::now() + chrono::Duration::minutes(4))).await;
+    let emil = server.login("ABCD-2345", "Emil").await;
+    let key = server.get(&emil, "household").await["startKey"].as_str().unwrap().to_string();
+    let everything = async || -> Value {
+        let sql = "SELECT jsonb_build_array((SELECT to_jsonb(h) FROM households h WHERE id = $1),
+                       (SELECT jsonb_agg(m) FROM members m WHERE household_id = $1), (SELECT jsonb_agg(p) FROM pets p WHERE household_id = $1),
+                       (SELECT jsonb_agg(e) FROM events e WHERE household_id = $1))";
+        sqlx::query_scalar(sql).bind(mine).fetch_one(&pg).await.unwrap()
+    };
+    let before = everything().await;
+
+    let request = start_request(&key);
+    let token = request["token"].as_str().unwrap();
+    let (status, body) = server.post("", "start", request.clone()).await;
+    assert_eq!((status, body), (StatusCode::OK, json!({ "token": token, "name": "Maja" })), "and nothing about whose link it was");
+
+    let state = server.get(token, "state").await;
+    assert_eq!((&state["name"], &state["stage"]), (&json!("Pip"), &json!("egg")));
+    assert_ne!(state["hatchesAt"], Value::Null, "the egg is found and starts hatching");
+    assert_eq!(state["events"].as_array().unwrap().len(), 1);
+    assert_eq!(state["events"][0]["text"], "Maja found a little egg 🥚");
+    let home = server.get(token, "household").await;
+    let (code, new_key) = (home["code"].as_str().unwrap(), home["startKey"].as_str().unwrap());
+    assert_eq!((&home["name"], code.len(), new_key.len()), (&json!("Skovvejen"), 9, 32));
+    assert_ne!(new_key, key);
+    let invited = server.post("", "code", json!({ "code": code })).await.1;
+    assert_eq!(invited, json!({ "name": "Skovvejen", "code": code, "members": ["Maja"] }), "no key for someone who only has the code");
+    let tz: String = sqlx::query_scalar("SELECT tz FROM households WHERE code = $1").bind(code).fetch_one(&pg).await.unwrap();
+    assert_eq!(tz, "America/New_York");
+
+    // The key opens nothing, and the household it came from hasn't changed.
+    assert_eq!(server.post("", "code", json!({ "code": key })).await.0, 401);
+    assert_eq!(server.post("", "login", json!({ "passcode": key, "name": "Emil" })).await.0, 401);
+    assert_eq!(server.post(&key, "household", json!({ "name": "Mine" })).await.0, 401);
+    server.post(token, "rename", json!({ "name": "Bo" })).await;
+    assert_eq!(everything().await, before);
+
+    // The new household can pass it on.
+    assert_eq!(server.post("", "start", start_request(new_key)).await.0, 200);
+
+    // A new code comes with a new key. The household that started with the old one stays.
+    admin(&url, &["new-code", &mine.to_string()]).await.unwrap();
+    assert_eq!(server.post("", "start", start_request(&key)).await.0, 401);
+    let renewed = server.get(&emil, "household").await["startKey"].as_str().unwrap().to_string();
+    assert_eq!(server.post("", "start", start_request(&renewed)).await.0, 200);
+    assert_eq!(server.get(token, "state").await["name"], "Bo");
+
+    let log = server.log();
+    for secret in [&key, new_key, &renewed, code, "ABCD-2345", token, "Maja", "Skovvejen", "Pip"] {
+        assert!(!log.contains(secret), "{secret} is in the log:\n{log}");
+    }
+}
+
+#[tokio::test]
+async fn starting_twice_or_failing_halfway_leaves_one_household() {
+    let (url, pg) = database().await;
+    let (server, other) = (Server::start(&url, &[]).await, Server::start(&url, &[]).await);
+    let key: String = sqlx::query_scalar("SELECT start_key FROM households").fetch_one(&pg).await.unwrap();
+    let request = start_request(&key);
+    let rows = async || -> Vec<i64> {
+        let sql = "SELECT ARRAY[(SELECT count(*) FROM households), (SELECT count(*) FROM pets), (SELECT count(*) FROM members),
+                       (SELECT count(*) FROM sessions), (SELECT count(*) FROM events)]";
+        sqlx::query_scalar(sql).fetch_one(&pg).await.unwrap()
+    };
+    let before = rows().await;
+
+    // The diary line is the last thing written.
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''no''; END';
+         CREATE TRIGGER fail BEFORE INSERT ON events FOR EACH ROW EXECUTE FUNCTION fail()",
+    )
+    .execute(&pg)
+    .await
+    .unwrap();
+    assert_eq!(server.post("", "start", request.clone()).await.0, 500);
+    assert_eq!(rows().await, before);
+    sqlx::raw_sql("DROP TRIGGER fail ON events").execute(&pg).await.unwrap();
+
+    let mut taps = tokio::task::JoinSet::new();
+    for i in 0..12 {
+        let base = if i % 2 == 0 { &server.base } else { &other.base };
+        let req = reqwest::Client::new().post(format!("{base}/api/start")).json(&request);
+        taps.spawn(async move { req.send().await.unwrap().json::<Value>().await.unwrap() });
+    }
+    let answer = json!({ "token": request["token"], "name": "Maja" });
+    assert_eq!(taps.join_all().await, vec![answer.clone(); 12]);
+    assert_eq!(server.post("", "start", request).await, (StatusCode::OK, answer), "a retry later on");
+    assert_eq!(rows().await, before.iter().map(|n| n + 1).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn starting_households_has_daily_limits() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let keys: Vec<String> = {
+        for code in ["b", "c", "d"] {
+            add_household(&pg, code, &adult(Utc::now())).await;
+        }
+        sqlx::query_scalar("SELECT start_key FROM households ORDER BY id").fetch_all(&pg).await.unwrap()
+    };
+    let start = async |server: &Server, key: &str| server.post("", "start", start_request(key)).await.0;
+
+    // All at once, ten of them get through.
+    let mut all = tokio::task::JoinSet::new();
+    for _ in 0..15 {
+        let req = reqwest::Client::new().post(format!("{}/api/start", server.base)).json(&start_request(&keys[0]));
+        all.spawn(async move { req.send().await.unwrap() });
+    }
+    let (mut started, mut refused) = (0, 0);
+    for res in all.join_all().await {
+        match res.status().as_u16() {
+            200 => started += 1,
+            429 => {
+                refused += 1;
+                assert!(res.text().await.unwrap().contains("Try again tomorrow"));
+            }
+            other => panic!("{other}"),
+        }
+    }
+    assert_eq!((started, refused, households(&pg).await), (10, 5, 14));
+
+    // Another key still works, until there are 30 in total. A restart changes nothing.
+    server.stop().await;
+    let server = Server::start(&url, &[]).await;
+    assert_eq!(start(&server, &keys[0]).await, 429);
+    for key in &keys[1..3] {
+        for _ in 0..10 {
+            assert_eq!(start(&server, key).await, 200);
+        }
+    }
+    assert_eq!(start(&server, &keys[3]).await, 429);
+    assert_eq!(households(&pg).await, 34);
+    // Emil can still make one himself, and everyone still gets in.
+    admin(&url, &["new-household", "Farm"]).await.unwrap();
+    server.login("b", "Emil").await;
+
+    sqlx::query("UPDATE households SET created_at = created_at - interval '25 hours'").execute(&pg).await.unwrap();
+    assert_eq!(start(&server, &keys[0]).await, 200);
+}
+
+#[tokio::test]
+async fn starting_a_household_checks_what_was_sent() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let key: String = sqlx::query_scalar("SELECT start_key FROM households").fetch_one(&pg).await.unwrap();
+    let with = |field: &str, value: &str| {
+        let mut request = start_request(&key);
+        request[field] = json!(value);
+        request
+    };
+    let long = "x".repeat(33);
+    for (field, bad) in [
+        ("household", ""), ("household", &long), ("household", "a\0b"), ("name", " "), ("name", &long[..25]), ("name", "\u{200B}"),
+        ("egg", ""), ("egg", &long[..17]), ("egg", "\u{2800}"), ("egg", "a\nb"), ("token", ""), ("token", "abcd"), ("token", &long), ("key", "a\0b"),
+    ] {
+        assert_eq!(server.post("", "start", with(field, bad)).await.0, 400, "{field} {bad:?}");
+    }
+    assert_eq!(households(&pg).await, 1);
+
+    let mut without = start_request(&key);
+    without.as_object_mut().unwrap().remove("tz");
+    for (request, tz) in [
+        (with("tz", "Asia/Tokyo"), "Asia/Tokyo"), (with("tz", "Mars/Olympus"), "Europe/Copenhagen"), (with("tz", ""), "Europe/Copenhagen"),
+        (with("tz", "a\0b"), "Europe/Copenhagen"), (without, "Europe/Copenhagen"),
+    ] {
+        assert_eq!(server.post("", "start", request).await.0, 200);
+        let saved: String = sqlx::query_scalar("SELECT tz FROM households ORDER BY id DESC LIMIT 1").fetch_one(&pg).await.unwrap();
+        assert_eq!(saved, tz);
+    }
+
+    // Wrong keys count as wrong codes do, and a household's code is not a key.
+    let from = async |key: &str, path: &str, body: Value| {
+        let req = reqwest::Client::new().post(format!("{}/api/{path}", server.base)).header("x-real-ip", "198.51.100.1");
+        let mut body = body;
+        if path == "start" {
+            body["key"] = json!(key);
+        }
+        req.json(&body).send().await.unwrap().status().as_u16()
+    };
+    for wrong in ["", "secret-code", &key.to_uppercase(), &key[1..], "undefined"] {
+        assert_eq!(from(wrong, "start", start_request("")).await, 401, "{wrong}");
+        assert_eq!(from("", "code", json!({ "code": "wrong" })).await, 401);
+    }
+    assert_eq!(from(&key, "start", start_request("")).await, 429);
+    assert_eq!(from("", "code", json!({ "code": "secret-code" })).await, 429);
+    assert_eq!(households(&pg).await, 6);
 }

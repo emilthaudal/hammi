@@ -44,11 +44,14 @@ pub struct PushSub {
 }
 
 #[derive(Serialize, FromRow)]
+#[serde(rename_all = "camelCase")]
 pub struct Household {
     #[serde(skip)]
     pub id: i64,
     pub name: String,
     pub code: String,
+    /// For the link that lets someone start a household of their own. Only for the household's members.
+    pub start_key: String,
 }
 
 /// The logged-in player.
@@ -88,7 +91,11 @@ pub struct World {
 impl World {
     /// Lock the household's pet, bring it up to the present and log what happened meanwhile.
     pub async fn open(pool: &PgPool, clock: &Clock, household_id: i64) -> Result<Self> {
-        let mut tx = pool.begin().await?;
+        Self::open_in(pool.begin().await?, clock, household_id).await
+    }
+
+    /// Like `open`, in a transaction that has already begun.
+    pub async fn open_in(mut tx: Transaction<'static, Postgres>, clock: &Clock, household_id: i64) -> Result<Self> {
         let sql = "SELECT p.id, p.pet, p.notify, h.tz, h.special_days,
                        ARRAY(SELECT id FROM pets WHERE household_id = h.id AND moved_to_meadow_at IS NOT NULL ORDER BY id)
                    FROM pets p JOIN households h ON h.id = p.household_id
@@ -363,17 +370,60 @@ pub async fn meadow_cuddle(pool: &PgPool, clock: &Clock, member: &Member, pet_id
 
 /// Find a household by its code as typed. The first household's code can be anything and has to match exactly.
 pub async fn household_by_code(pool: &PgPool, typed: &str) -> Result<Option<Household>> {
-    let sql = "SELECT id, name, code FROM households WHERE code IN ($1, $2) ORDER BY code = $1 DESC LIMIT 1";
+    let sql = "SELECT id, name, code, start_key FROM households WHERE code IN ($1, $2) ORDER BY code = $1 DESC LIMIT 1";
     Ok(sqlx::query_as(sql).bind(typed).bind(codes::normalize(typed)).fetch_optional(pool).await?)
 }
 
 pub async fn household(pool: &PgPool, id: i64) -> Result<Household> {
-    Ok(sqlx::query_as("SELECT id, name, code FROM households WHERE id = $1").bind(id).fetch_one(pool).await?)
+    Ok(sqlx::query_as("SELECT id, name, code, start_key FROM households WHERE id = $1").bind(id).fetch_one(pool).await?)
 }
 
 pub async fn rename_household(pool: &PgPool, id: i64, name: &str) -> Result<Household> {
-    let sql = "UPDATE households SET name = $1 WHERE id = $2 RETURNING id, name, code";
+    let sql = "UPDATE households SET name = $1 WHERE id = $2 RETURNING id, name, code, start_key";
     Ok(sqlx::query_as(sql).bind(name).bind(id).fetch_one(pool).await?)
+}
+
+/// Some(()) if this is a household's start key.
+pub async fn start_key(pool: &PgPool, key: &str) -> Result<Option<()>> {
+    let found: Option<i64> = sqlx::query_scalar("SELECT id FROM households WHERE start_key = $1").bind(key).fetch_optional(pool).await?;
+    Ok(found.map(|_| ()))
+}
+
+/// Households that can be started in 24 hours with one key, and with all keys together.
+const STARTS_PER_KEY: i64 = 10;
+const STARTS: i64 = 30;
+/// Advisory lock key: households are started one at a time, so that none slips past the limits or is started twice.
+const START_LOCK: i64 = 0x7374617274;
+
+pub enum Start {
+    /// The new household's pet. Nothing is saved until `commit`.
+    New(Box<World>),
+    /// This token already started one; the name of its member.
+    Before(String),
+    TooMany,
+}
+
+/// Start a household with someone's start key, for whoever will log in with `token`.
+pub async fn start_household(pool: &PgPool, clock: &Clock, key: &str, token: &str, name: &str, tz: Tz, egg_name: String) -> Result<Start> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(START_LOCK).execute(&mut *tx).await?;
+    if let Some(member) = member_by_token(&mut *tx, token).await? {
+        return Ok(Start::Before(member.name));
+    }
+    let (with_key, all): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE started_with = $1), count(*) FROM households
+         WHERE started_with IS NOT NULL AND created_at > now() - interval '24 hours'",
+    )
+    .bind(key)
+    .fetch_one(&mut *tx)
+    .await?;
+    if with_key >= STARTS_PER_KEY || all >= STARTS {
+        return Ok(Start::TooMany);
+    }
+    let egg = Pet { name: egg_name, ..Pet::new(clock.now(), rand::random()) };
+    let (id, _) = setup::new_household(&mut tx, name, tz, &egg).await?;
+    sqlx::query("UPDATE households SET started_with = $1 WHERE id = $2").bind(key).bind(id).execute(&mut *tx).await?;
+    Ok(Start::New(Box::new(World::open_in(tx, clock, id).await?)))
 }
 
 /// The household's members, (id, name), first one first.
@@ -382,13 +432,13 @@ pub async fn members(db: impl PgExecutor<'_>, household_id: i64) -> Result<Vec<(
     Ok(sqlx::query_as(sql).bind(household_id).fetch_all(db).await?)
 }
 
-pub async fn member_by_token(pool: &PgPool, token: &str) -> Result<Option<Member>> {
+pub async fn member_by_token(db: impl PgExecutor<'_>, token: &str) -> Result<Option<Member>> {
     Ok(sqlx::query_as(
         "SELECT m.id, m.household_id, m.name FROM sessions s JOIN members m ON m.id = s.member_id
          WHERE s.token_hash = $1",
     )
     .bind(token_hash(token))
-    .fetch_optional(pool)
+    .fetch_optional(db)
     .await?)
 }
 

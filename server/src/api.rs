@@ -8,10 +8,11 @@ use axum::{
     Json, Router,
 };
 use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
 use crate::codes::Address;
-use crate::db::{self, Decoration, Event, Household, Member, PushSub, Treasure, World};
+use crate::db::{self, Decoration, Event, Household, Member, PushSub, Start, Treasure, World};
 use crate::game::{Action, ActionKind, Food, Form, Fur, Game, Mood, Pet, SecretForm, Stage};
 use crate::{gifts, Shared};
 
@@ -20,6 +21,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/health", get(health))
         .route("/api/code", post(check_code))
         .route("/api/login", post(login))
+        .route("/api/start", post(start))
         .route("/api/household", get(get_household).post(rename_household))
         .route("/api/state", get(get_state))
         .route("/api/action", post(action))
@@ -206,7 +208,11 @@ pub const HOUSEHOLD_NAME_MAX: usize = 32;
 
 /// The household with this code, unless there have been too many wrong ones.
 async fn enter(s: &Shared, headers: &HeaderMap, code: &str) -> ApiResult<Household> {
-    let code = clean_text("code", code)?;
+    guarded(s, headers, db::household_by_code(&s.pool, clean_text("code", code)?)).await
+}
+
+/// What `look` finds with a code or key, unless there have been too many wrong ones.
+async fn guarded<T>(s: &Shared, headers: &HeaderMap, look: impl Future<Output = anyhow::Result<Option<T>>>) -> ApiResult<T> {
     let from = Address::of(headers);
     let too_many = || {
         let text = "That's a lot of tries! Take a little break and try again in ten minutes.";
@@ -215,7 +221,7 @@ async fn enter(s: &Shared, headers: &HeaderMap, code: &str) -> ApiResult<Househo
     if !s.guesses.allow(from, Instant::now()) {
         return Err(too_many());
     }
-    let found = db::household_by_code(&s.pool, code).await?;
+    let found = look.await?;
     // Asked again, because other tries may have been answered meanwhile.
     let allowed = if found.is_some() { s.guesses.allow(from, Instant::now()) } else { s.guesses.wrong(from, Instant::now()) };
     if !allowed {
@@ -231,15 +237,15 @@ struct CodeReq {
 
 #[derive(Serialize)]
 struct CodeRes {
-    #[serde(flatten)]
-    household: Household,
+    name: String,
+    code: String,
     members: Vec<String>,
 }
 
 async fn check_code(State(s): State<Shared>, headers: HeaderMap, Json(req): Json<CodeReq>) -> ApiResult<Json<CodeRes>> {
     let household = enter(&s, &headers, &req.code).await?;
     let members = db::members(&s.pool, household.id).await?.into_iter().map(|(_, name)| name).collect();
-    Ok(Json(CodeRes { household, members }))
+    Ok(Json(CodeRes { name: household.name, code: household.code, members }))
 }
 
 async fn get_household(State(s): State<Shared>, who: Member) -> ApiResult<Json<Household>> {
@@ -267,13 +273,50 @@ async fn login(State(s): State<Shared>, headers: HeaderMap, Json(req): Json<Logi
     let household = enter(&s, &headers, &req.passcode).await?;
     let name = clean_name(&req.name, 24)?;
     let token = hex::encode(rand::random::<[u8; 32]>());
-    let mut w = World::open(&s.pool, &s.clock, household.id).await?;
-    let name = w.create_session(&token, &name).await?;
+    let w = World::open(&s.pool, &s.clock, household.id).await?;
+    sign_in(w, token, &name).await
+}
+
+async fn sign_in(mut w: World, token: String, name: &str) -> ApiResult<Json<LoginRes>> {
+    let name = w.create_session(&token, name).await?;
     if w.pet.find_egg(w.now) {
         w.add_event(w.now, &name, &format!("{name} found a little egg 🥚")).await?;
     }
     w.commit().await?;
     Ok(Json(LoginRes { token, name }))
+}
+
+#[derive(Deserialize)]
+struct StartReq {
+    key: String,
+    /// 32 random bytes in hex, picked by the app, to log in with. Asking again with the same token starts nothing new.
+    token: String,
+    household: String,
+    name: String,
+    egg: String,
+    #[serde(default)]
+    tz: String,
+}
+
+/// Start a new household with the key from someone's link, and log in to it.
+async fn start(State(s): State<Shared>, headers: HeaderMap, Json(req): Json<StartReq>) -> ApiResult<Json<LoginRes>> {
+    let key = clean_text("link", &req.key)?;
+    if hex::decode(&req.token).map_or(0, |t| t.len()) != 32 {
+        return Err(bad_request("That didn't work. Open the link again."));
+    }
+    let household = clean_name(&req.household, HOUSEHOLD_NAME_MAX)?;
+    let name = clean_name(&req.name, 24)?;
+    let egg = clean_name(&req.egg, PET_NAME_MAX)?;
+    let tz = req.tz.parse().unwrap_or(Tz::Europe__Copenhagen);
+    guarded(&s, &headers, db::start_key(&s.pool, key)).await?;
+    match db::start_household(&s.pool, &s.clock, key, &req.token, &household, tz, egg).await? {
+        Start::New(w) => sign_in(*w, req.token, &name).await,
+        Start::Before(name) => Ok(Json(LoginRes { token: req.token, name })),
+        Start::TooMany => {
+            let text = "So many new hamsters today! The nest is empty for now. Try again tomorrow.";
+            Err(ApiError(StatusCode::TOO_MANY_REQUESTS, text.into()))
+        }
+    }
 }
 
 async fn get_state(State(s): State<Shared>, who: Member) -> ApiResult<Json<PetView>> {

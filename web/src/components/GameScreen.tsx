@@ -35,7 +35,12 @@ const KEYS: Record<string, ButtonId> = {
   Escape: "C",
 };
 
-type Props = { session: Session; onLogout: () => void };
+type Props = {
+  session: Session;
+  /** Whether this household was started a moment ago. */
+  justStarted: boolean;
+  onLogout: () => void;
+};
 type Panel = "log" | "treasures" | "album" | null;
 
 function disabledFor(pet: PetView | null): boolean[] {
@@ -47,7 +52,7 @@ function disabledFor(pet: PetView | null): boolean[] {
   });
 }
 
-export function GameScreen({ session, onLogout }: Props) {
+export function GameScreen({ session, justStarted, onLogout }: Props) {
   const scene = useMemo(() => new Scene(), []);
   const [pet, setPet] = useState<PetView | null>(null);
   const [selected, setSelected] = useState(-1);
@@ -61,6 +66,8 @@ export function GameScreen({ session, onLogout }: Props) {
   const [firstForm, setFirstForm] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [gift, setGift] = useState<{ item: TreasureId; isNew: boolean; from: string } | null>(null);
+  /** Until Settings has been opened once. */
+  const [welcome, setWelcome] = useState(justStarted);
   const [hint, setHint] = useState<GameId | null>(null);
   const busy = useRef(false);
   const latestPet = useRef<PetView | null>(null);
@@ -281,6 +288,11 @@ export function GameScreen({ session, onLogout }: Props) {
     };
   }, [inMeadow]);
 
+  const openSettings = () => {
+    setShowSettings(true);
+    setWelcome(false);
+  };
+
   const leaveMeadow = useCallback(() => {
     flushSync(() => setInMeadow(false));
     meadowButton.current?.focus();
@@ -307,7 +319,7 @@ export function GameScreen({ session, onLogout }: Props) {
         <PixelIcon id="meadow" />
         <span>Meadow</span>
       </button>
-      <button type="button" className="corner gear" aria-label="Settings" onClick={() => setShowSettings(true)}>
+      <button type="button" className="corner gear" aria-label="Settings" onClick={openSettings}>
         <GearIcon />
       </button>
       {pet?.celebration && (
@@ -331,6 +343,15 @@ export function GameScreen({ session, onLogout }: Props) {
           <p className="hint">
             <strong>{GAMES.find((g) => g.id === hint)?.title}</strong>{" "}
             {GAMES.find((g) => g.id === hint)?.howTo(petName)}
+          </p>
+        )}
+        {welcome && (
+          <p className="hint">
+            Welcome! Look in{" "}
+            <button type="button" className="link inline" onClick={openSettings}>
+              Settings
+            </button>{" "}
+            for your household's code and invite link. The code gets you back in on another device.
           </p>
         )}
         {moved && (

@@ -17,7 +17,7 @@ use sqlx::{PgConnection, PgPool};
 use crate::db::{token_hash, Event, PushSub, Treasure};
 use crate::game::{Pet, SpecialDay};
 use crate::notify::NotifyState;
-use crate::{env_or, Clock};
+use crate::{codes, env_or, Clock};
 
 /// Advisory lock key, so two servers starting together don't both do the first setup.
 const SETUP_LOCK: i64 = 0x68616d6d69;
@@ -132,15 +132,17 @@ fn rows<T>(db: &Connection, sql: &str, read: impl FnMut(&Row) -> rusqlite::Resul
     rows.with_context(|| sql.to_string())
 }
 
-pub async fn insert_household(
-    db: &mut PgConnection,
-    name: &str,
-    code: &str,
-    tz: Tz,
-    special_days: &[SpecialDay],
-) -> Result<i64> {
+async fn insert_household(db: &mut PgConnection, name: &str, code: &str, tz: Tz, special_days: &[SpecialDay]) -> Result<i64> {
     let sql = "INSERT INTO households (name, code, tz, special_days) VALUES ($1, $2, $3, $4) RETURNING id";
     Ok(sqlx::query_scalar(sql).bind(name).bind(code).bind(tz.name()).bind(Json(special_days)).fetch_one(db).await?)
+}
+
+/// Make a household with a new random code and this egg. Returns its id and code.
+pub async fn new_household(db: &mut PgConnection, name: &str, tz: Tz, egg: &Pet) -> Result<(i64, String)> {
+    let code = codes::generate();
+    let id = insert_household(db, name, &code, tz, &[]).await?;
+    lay_egg(db, id, egg).await?;
+    Ok((id, code))
 }
 
 const INSERT_PET: &str = "INSERT INTO pets (household_id, pet, notify, created_at) VALUES ($1, $2, $3, $4) RETURNING id";
