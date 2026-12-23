@@ -5,7 +5,7 @@ import { GAMES } from "../game/games/common";
 import { formOf } from "../game/looks";
 import { Scene } from "../game/scene";
 import { treasureName, withArticle } from "../game/treasures";
-import { sawFirst, setSawFirst, type Session } from "../storage";
+import { loadWelcome, saveWelcome, sawFirst, setSawFirst, type Session } from "../storage";
 import { needsOf } from "../needs";
 import { timeAgo } from "../time";
 import type { ActionType, FoodId, GameId, PetView, TreasureId } from "../types";
@@ -37,8 +37,6 @@ const KEYS: Record<string, ButtonId> = {
 
 type Props = {
   session: Session;
-  /** Whether this household was started a moment ago. */
-  justStarted: boolean;
   onLogout: () => void;
 };
 type Panel = "log" | "treasures" | "album" | null;
@@ -52,7 +50,7 @@ function disabledFor(pet: PetView | null): boolean[] {
   });
 }
 
-export function GameScreen({ session, justStarted, onLogout }: Props) {
+export function GameScreen({ session, onLogout }: Props) {
   const scene = useMemo(() => new Scene(), []);
   const [pet, setPet] = useState<PetView | null>(null);
   const [selected, setSelected] = useState(-1);
@@ -67,7 +65,7 @@ export function GameScreen({ session, justStarted, onLogout }: Props) {
   const [toast, setToast] = useState<string | null>(null);
   const [gift, setGift] = useState<{ item: TreasureId; isNew: boolean; from: string } | null>(null);
   /** Until Settings has been opened once. */
-  const [welcome, setWelcome] = useState(justStarted);
+  const [welcome, setWelcome] = useState(loadWelcome);
   const [hint, setHint] = useState<GameId | null>(null);
   const busy = useRef(false);
   const latestPet = useRef<PetView | null>(null);
@@ -291,6 +289,7 @@ export function GameScreen({ session, justStarted, onLogout }: Props) {
   const openSettings = () => {
     setShowSettings(true);
     setWelcome(false);
+    saveWelcome(false);
   };
 
   const leaveMeadow = useCallback(() => {

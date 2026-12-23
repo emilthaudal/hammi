@@ -60,7 +60,16 @@ pub struct Member {
     pub id: i64,
     pub household_id: i64,
     pub name: String,
+    /// Whether the household was started with a link, so by anyone at all.
+    pub started: bool,
 }
+
+/// Limits on what one household can store, far above what a family needs.
+pub const MEMBERS: usize = 20;
+const PUSH_SUBS: i64 = 20;
+const SESSIONS_PER_MEMBER: i64 = 50;
+/// More than the 200 lines a pet can bring from home, so a cuddle on its first day there is always written down.
+const MEADOW_LINES_PER_DAY: i64 = 300;
 
 pub fn token_hash(token: &str) -> Vec<u8> {
     Sha256::digest(token).to_vec()
@@ -271,12 +280,14 @@ impl World {
 
     /// Log `name` in with a new token, creating the member the first time. Returns the member's name, which may have
     /// other capitals than `name`. Older households can have both "Emil" and "emil", so the exact name goes first.
-    pub async fn create_session(&mut self, token: &str, name: &str) -> Result<String> {
+    /// None if someone new finds the household full.
+    pub async fn create_session(&mut self, token: &str, name: &str) -> Result<Option<String>> {
         let mut members = members(&mut *self.tx, self.household_id).await?;
         let same = |(_, n): &(i64, String)| n.to_lowercase() == name.to_lowercase();
         let known = members.iter().position(|(_, n)| n == name).or_else(|| members.iter().position(same));
         let (id, name) = match known {
             Some(i) => members.swap_remove(i),
+            None if members.len() >= MEMBERS => return Ok(None),
             None => {
                 sqlx::query_as("INSERT INTO members (household_id, name) VALUES ($1, $2) RETURNING id, name")
                     .bind(self.household_id)
@@ -290,7 +301,15 @@ impl World {
             .bind(id)
             .execute(&mut *self.tx)
             .await?;
-        Ok(name)
+        sqlx::query(
+            "DELETE FROM sessions WHERE token_hash IN
+                 (SELECT token_hash FROM sessions WHERE member_id = $1 ORDER BY created_at DESC OFFSET $2)",
+        )
+        .bind(id)
+        .bind(SESSIONS_PER_MEMBER)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(Some(name))
     }
 }
 
@@ -351,7 +370,8 @@ pub async fn meadow_diary(db: impl PgExecutor<'_>, household_id: i64, pet_id: i6
     Ok(sqlx::query_as(sql).bind(household_id).bind(pet_id).fetch_all(db).await?)
 }
 
-/// Cuddle a pet in the Meadow. Only its diary changes, and nothing is ever trimmed from it.
+/// Cuddle a pet in the Meadow. Only its diary changes, and nothing is ever trimmed from it. On a day with very many lines
+/// the last cuddles are not written down.
 /// Returns the diary, or None if this household has no such pet there.
 pub async fn meadow_cuddle(pool: &PgPool, clock: &Clock, member: &Member, pet_id: i64) -> Result<Option<Vec<Event>>> {
     let mut tx = pool.begin().await?;
@@ -360,7 +380,10 @@ pub async fn meadow_cuddle(pool: &PgPool, clock: &Clock, member: &Member, pet_id
     let name: Option<String> = sqlx::query_scalar(sql).bind(member.household_id).bind(pet_id).fetch_optional(&mut *tx).await?;
     let Some(name) = name else { return Ok(None) };
     let (now, text) = (clock.now(), format!("{} cuddled {name}", member.name));
-    if !merge_event(&mut tx, pet_id, now, &member.name, &text).await? {
+    let today = "SELECT count(*) FROM events WHERE pet_id = $1 AND at > $2";
+    if !merge_event(&mut tx, pet_id, now, &member.name, &text).await?
+        && sqlx::query_scalar::<_, i64>(today).bind(pet_id).bind(now - Duration::hours(24)).fetch_one(&mut *tx).await? < MEADOW_LINES_PER_DAY
+    {
         insert_event(&mut tx, member.household_id, pet_id, now, &member.name, &text).await?;
     }
     let diary = meadow_diary(&mut *tx, member.household_id, pet_id).await?;
@@ -394,6 +417,13 @@ const STARTS: i64 = 30;
 /// Advisory lock key: households are started one at a time, so that none slips past the limits or is started twice.
 const START_LOCK: i64 = 0x7374617274;
 
+/// Whether the limits leave room for another household with this key.
+pub async fn may_start(db: impl PgExecutor<'_>, key: &str) -> Result<bool> {
+    let sql = "SELECT count(*) FILTER (WHERE started_with = $1) < $2 AND count(*) < $3 FROM households
+               WHERE started_with IS NOT NULL AND created_at > now() - interval '24 hours'";
+    Ok(sqlx::query_scalar(sql).bind(key).bind(STARTS_PER_KEY).bind(STARTS).fetch_one(db).await?)
+}
+
 pub enum Start {
     /// The new household's pet. Nothing is saved until `commit`.
     New(Box<World>),
@@ -409,14 +439,7 @@ pub async fn start_household(pool: &PgPool, clock: &Clock, key: &str, token: &st
     if let Some(member) = member_by_token(&mut *tx, token).await? {
         return Ok(Start::Before(member.name));
     }
-    let (with_key, all): (i64, i64) = sqlx::query_as(
-        "SELECT count(*) FILTER (WHERE started_with = $1), count(*) FROM households
-         WHERE started_with IS NOT NULL AND created_at > now() - interval '24 hours'",
-    )
-    .bind(key)
-    .fetch_one(&mut *tx)
-    .await?;
-    if with_key >= STARTS_PER_KEY || all >= STARTS {
+    if !may_start(&mut *tx, key).await? {
         return Ok(Start::TooMany);
     }
     let egg = Pet { name: egg_name, ..Pet::new(clock.now(), rand::random()) };
@@ -433,7 +456,8 @@ pub async fn members(db: impl PgExecutor<'_>, household_id: i64) -> Result<Vec<(
 
 pub async fn member_by_token(db: impl PgExecutor<'_>, token: &str) -> Result<Option<Member>> {
     Ok(sqlx::query_as(
-        "SELECT m.id, m.household_id, m.name FROM sessions s JOIN members m ON m.id = s.member_id
+        "SELECT m.id, m.household_id, m.name, h.started_with IS NOT NULL AS started
+         FROM sessions s JOIN members m ON m.id = s.member_id JOIN households h ON h.id = m.household_id
          WHERE s.token_hash = $1",
     )
     .bind(token_hash(token))
@@ -473,21 +497,37 @@ pub async fn take_back(pool: &PgPool, household_id: i64, item: &str) -> Result<(
     Ok(())
 }
 
-/// Save a device's subscription. A device that was subscribed before moves to this member and household.
+/// Save a device's subscription. A device that was subscribed before moves to this member and household. When the household
+/// has too many, the member's own oldest makes room, or else the household's. The app sends it again each time it opens, so
+/// the oldest is the device that has been away longest.
 pub async fn upsert_push_sub(pool: &PgPool, member: &Member, sub: &PushSub) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT 1 FROM households WHERE id = $1 FOR NO KEY UPDATE").bind(member.household_id).execute(&mut *tx).await?;
     sqlx::query(
         "INSERT INTO push_subs (endpoint, household_id, member_id, p256dh, auth) VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT (endpoint) DO UPDATE SET household_id = excluded.household_id, member_id = excluded.member_id,
-             p256dh = excluded.p256dh, auth = excluded.auth",
+             p256dh = excluded.p256dh, auth = excluded.auth, created_at = excluded.created_at",
     )
     .bind(&sub.endpoint)
     .bind(member.household_id)
     .bind(member.id)
     .bind(&sub.p256dh)
     .bind(&sub.auth)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(())
+    sqlx::query(
+        "DELETE FROM push_subs WHERE endpoint IN
+             (SELECT endpoint FROM push_subs WHERE household_id = $1 AND endpoint <> $3
+              ORDER BY (member_id IS NOT DISTINCT FROM $2) DESC, created_at
+              LIMIT (SELECT greatest(count(*) - $4, 0) FROM push_subs WHERE household_id = $1))",
+    )
+    .bind(member.household_id)
+    .bind(member.id)
+    .bind(&sub.endpoint)
+    .bind(PUSH_SUBS)
+    .execute(&mut *tx)
+    .await?;
+    Ok(tx.commit().await?)
 }
 
 pub async fn delete_push_sub(pool: &PgPool, household_id: i64, endpoint: &str) -> Result<()> {

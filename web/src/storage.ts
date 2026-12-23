@@ -41,7 +41,28 @@ export function setSawFirst(pet: number) {
   }
 }
 
+const WELCOME_KEY = "hammi.welcome";
+
+/** Whether to say where the code is, after starting a household and until Settings was opened. */
+export function loadWelcome(): boolean {
+  try {
+    return localStorage.getItem(WELCOME_KEY) !== null;
+  } catch {
+    return false;
+  }
+}
+
+export function saveWelcome(show: boolean) {
+  try {
+    if (show) localStorage.setItem(WELCOME_KEY, "1");
+    else localStorage.removeItem(WELCOME_KEY);
+  } catch {
+    // Not kept, so it isn't shown.
+  }
+}
+
 export function clearSession() {
+  saveWelcome(false);
   try {
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(NAME_KEY);

@@ -35,7 +35,7 @@ A household has a **code** and an **invite link**, no email or passwords. Whoeve
 - **Invite link:** `https://<host>/#join=<code>`. The fragment never reaches the server or its logs, and the app removes it from the address bar. Someone who is already in another household is asked before moving, and a device that gets notifications then gets them from the new household. The app tells the server again each time it opens, and Settings says so when that fails.
 - **Settings** shows the code, shares the link and lets any member rename the household. On iPhone the Home Screen app may not share Safari's login, so Settings says it may ask for the code once.
 
-**Wrong codes** are limited in memory, per 10 minutes: 10 from one address (an IPv6 /48 counts as one) and 300 from everyone together. After that the answer is 429, also for a right code. Right codes don't count, and everyone who is signed in is unaffected. An address where someone signed in has used the app since the server started gets 60 instead, whatever the others do, so neither an attack from elsewhere nor a guessing neighbour easily locks a family out at home. Someone new, somewhere new, may have to wait it out. Every wrong code gets the same answer from the same single query.
+**Wrong codes** are limited in memory, per 10 minutes: 10 from one address (an IPv6 /48 counts as one) and 300 from everyone together. After that the answer is 429, also for a right code. Right codes don't count, and everyone who is signed in is unaffected. An address where a member of a household has used the app since the server started gets 60 instead, whatever the others do, so neither an attack from elsewhere nor a guessing neighbour easily locks a family out at home. Someone new, somewhere new, may have to wait it out. Households that came from a start link don't give their address this, because anyone can start one. Every wrong code gets the same answer from the same single query.
 
 The address is `X-Real-IP` and nothing else. Railway's edge overwrites it on every request, and takes it from `CF-Connecting-IP` only when Cloudflare's own (IPv4) addresses connect. `CF-Connecting-IP` itself reaches the server unchecked, so anyone who goes around Cloudflare can forge it. If `X-Real-IP` ever were forgeable, the shared limit still holds. An `X-Real-IP` inside [Cloudflare's own ranges](https://www.cloudflare.com/ips) can be any number of visitors, so only the shared limit applies to it.
 
@@ -44,11 +44,24 @@ The address is `X-Real-IP` and nothing else. Railway's edge overwrites it on eve
 Anyone can give someone else a hamster of their own. Next to the invite, Settings shares a **start link**, `https://<host>/#start=<key>`. The invite is for looking after this pet together; the start link is for a new household with a new egg.
 
 - **The key** is a random secret of its own (122 bits), one per household and never its code. It opens nothing in the household it came from, and no answer says whose it is. Only members get to see it. A new household has its own, so it can be passed on. Like a code, it leaves the address bar at once and is never logged.
-- **The screen** asks for the household's name, the visitor's name and the egg's name, and goes straight to the game. The egg counts as found, so it hatches after 5 minutes. A line below the device says that the code and invite link are in Settings, until Settings has been opened. The time zone is the browser's; one the server doesn't know becomes `Europe/Copenhagen`.
+- **The screen** asks for the household's name, the visitor's name and the egg's name, and goes straight to the game. The egg counts as found, so it hatches after 5 minutes. A line below the device says that the code and invite link are in Settings, until Settings has been opened. The time zone is the browser's; none, or one the server doesn't know, becomes `Europe/Copenhagen`. Going back works while the answer is still under way, and the answer then no longer logs in.
+- **A link that was replaced or used up** says so when it is opened, instead of the form. A wrong key counts as a wrong code there too.
 - **Someone already logged in** is asked first, with the code to come back, as with an invite. Until the new household is made, cancelling changes nothing.
 - **One transaction** makes the household, egg, member, login and diary line. The app picks the login token itself and sends the same one on every try, so a double tap, or a retry after a lost answer, gets the household that was already made.
-- **Limits:** 10 new households in 24 hours with one key and 30 with all keys together, counted in the database (`started_with` is the key that was used). After that the answer is a friendly 429. Those from `new-household` don't count. Wrong keys count as wrong codes, see above.
+- **Limits:** 10 new households in 24 hours with one key and 30 with all keys together, counted in the database (`started_with` is the key that was used). After that the answer is a friendly 429. Those from `new-household` don't count. Wrong keys count as wrong codes, see above. The server makes one household at a time; whoever has waited 2 seconds for a turn gets a friendly 429, so a flood doesn't take the database connections from everyone else.
 - **Stopping a leaked link:** `new-code` replaces the key together with the code. Households already started with it stay, and so do their own links.
+
+### What one household can store
+
+Anyone with a start link can log in, so nothing a member sends may grow without end. These limits are far above what a family needs:
+
+- **20 members.** Someone new gets a 400 after that; everyone already in it can always sign in.
+- **50 logins per member.** The oldest is signed out.
+- **20 devices with notifications.** A new one takes the place of the member's own oldest, or of the household's oldest when they have none. The app subscribes again each time it opens, so the oldest is the one that was away longest.
+- **Subscriptions** may only point to the push services of Apple, Google, Mozilla and Microsoft (`PUSH_HOSTS`, matched as the exact host or a subdomain), with at most 2048 characters for the endpoint, 128 for `p256dh` and 64 for `auth`. The server follows no redirects when it pushes.
+- **300 lines in 24 hours** in the diary of a pet in the Meadow, which is never trimmed. Cuddles after that work but aren't written down.
+
+Names, gifts (one a day per member), eggs, treasures and decorations have limits of their own.
 
 ### Admin commands
 
@@ -259,11 +272,12 @@ Milestone pushes (hatched, grew, birthday, new egg, special day) are queued thro
 
 ## API
 
-All `/api/*` routes except `code`, `login`, `start`, `health` and `push/key` require `Authorization: Bearer <token>`. JSON field names are camelCase.
+All `/api/*` routes except `code`, `login`, `start`, `start/check`, `health` and `push/key` require `Authorization: Bearer <token>`. JSON field names are camelCase.
 
 ```
 POST   /api/code            { code } → { name, code, members: string[] }   the household; 401 on a wrong code, 429 after too many
 POST   /api/login           { passcode, name } → { token, name }      `passcode` is the code; 401 and 429 as above
+POST   /api/start/check     { key } → 204 when the start link works. 401 on a wrong key, 429 after too many wrong ones or too many new households
 POST   /api/start           { key, token, household, name, egg, tz } → { token, name }  makes a household and logs in with `token`, 32 random bytes in hex from the app; the same one again makes nothing new. 401 on a wrong key, 429 after too many wrong ones or too many new households
 GET    /api/household       → { name, code, startKey }
 POST   /api/household       { name } → { name, code, startKey }                  renames the household, 1–32 chars
@@ -342,6 +356,7 @@ The service worker keeps the last page and its assets for offline use. It serves
 | `HAMMI_TZ` | `Europe/Copenhagen` | first start only: sleep schedule and quiet hours |
 | `VAPID_PRIVATE_KEY` / `VAPID_PUBLIC_KEY` | — | generate with `hammi-server gen-vapid`; push is disabled when unset |
 | `VAPID_SUBJECT` | `mailto:hammi@example.com` | |
+| `PUSH_HOSTS` | Apple, Google, Mozilla and Microsoft | hosts that a push subscription may point to, separated by spaces |
 | `STATIC_DIR` | `../web/dist` | `/app/web` in the container |
 | `HAMMI_CELEBRATE` | — | first start only: special days, see Surprises |
 | `HAMMI_SPEED` | `1` | time multiplier for local testing (e.g. `60` = one hour per minute) |

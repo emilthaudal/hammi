@@ -4,9 +4,9 @@ import { Login } from "./components/Login";
 import { Start } from "./components/Start";
 import { SwitchHousehold } from "./components/SwitchHousehold";
 import { movePush } from "./push";
-import { clearSession, loadSession, saveSession, type Session } from "./storage";
+import { clearSession, loadSession, saveSession, saveWelcome, type Session } from "./storage";
 
-type Link = { kind: "join" | "start"; secret: string };
+export type Link = { kind: "join" | "start"; secret: string };
 
 /** An invite link, /#join=<code>, or a start link, /#start=<key>. Takes it out of the address bar. */
 function takeLink(): Link | null {
@@ -27,7 +27,6 @@ export function App() {
   const [session, setSession] = useState<Session | null>(loadSession);
   const [link, setLink] = useState(openedWith);
   const [switching, setSwitching] = useState(false);
-  const [justStarted, setJustStarted] = useState(false);
 
   // A link opened while the app is already open.
   useEffect(() => {
@@ -50,7 +49,7 @@ export function App() {
     (s: Session, started = false) => {
       saveSession(s);
       setSession(s);
-      setJustStarted(started);
+      saveWelcome(started);
       dropLink();
     },
     [dropLink],
@@ -82,12 +81,12 @@ export function App() {
   }
   return (
     <>
-      <GameScreen key={session.token} session={session} justStarted={justStarted} onLogout={logout} />
+      <GameScreen key={session.token} session={session} onLogout={logout} />
       {link && (
         <SwitchHousehold
           key={link.secret}
           session={session}
-          invite={invite}
+          link={link}
           onStay={dropLink}
           onSwitch={() => setSwitching(true)}
           onLogout={logout}

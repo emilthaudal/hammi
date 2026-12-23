@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
-import { api, codeError, UnauthorizedError } from "../api";
+import { api, codeError, startError, UnauthorizedError } from "../api";
+import type { Link } from "../App";
 import type { Session } from "../storage";
 import type { Household, Invited } from "../types";
 import { Sheet } from "./Sheet";
 
-type Props = { session: Session; invite: string | null; onStay: () => void; onSwitch: () => void; onLogout: () => void };
+type Props = { session: Session; link: Link; onStay: () => void; onSwitch: () => void; onLogout: () => void };
 
-/** Asks before a link moves someone who is logged in to another household, or without `invite` to one of their own. */
-export function SwitchHousehold({ session, invite, onStay, onSwitch, onLogout }: Props) {
+/** Asks before a link moves someone who is logged in to another household, or with a start link to one of their own. */
+export function SwitchHousehold({ session, link, onStay, onSwitch, onLogout }: Props) {
+  const { kind, secret } = link;
   const [homes, setHomes] = useState<{ current: Household; invited: Invited | null } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -19,18 +21,19 @@ export function SwitchHousehold({ session, invite, onStay, onSwitch, onLogout }:
           if (e instanceof UnauthorizedError) onLogout();
           throw e;
         });
-        const invited = invite === null ? null : await api.code(invite);
+        const invited = kind === "join" ? await api.code(secret) : null;
+        if (kind === "start") await api.checkStart(secret);
         if (gone) return;
         if (current.code === invited?.code) onStay();
         else setHomes({ current, invited });
       } catch (e) {
-        if (!gone) setError(codeError(e));
+        if (!gone) setError(kind === "join" ? codeError(e) : startError(e));
       }
     })();
     return () => {
       gone = true;
     };
-  }, [session.token, invite, onStay, onLogout]);
+  }, [session.token, kind, secret, onStay, onLogout]);
 
   if (!homes && !error) return null;
   return (

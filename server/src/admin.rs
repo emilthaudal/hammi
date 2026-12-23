@@ -15,7 +15,7 @@ async fn pool() -> Result<PgPool> {
 
 pub async fn new_household(name: &str, tz: &str) -> Result<()> {
     ensure!(!name.starts_with('-'), "{name} is not a household name");
-    let name = api::clean_name(name, api::HOUSEHOLD_NAME_MAX).map_err(|e| anyhow!(e.1))?;
+    let name = api::clean_name("name", name, api::HOUSEHOLD_NAME_MAX).map_err(|e| anyhow!(e.1))?;
     let tz: Tz = tz.parse().map_err(|e| anyhow!("--tz: {e}"))?;
     let mut tx = pool().await?.begin().await?;
     // The first household is made by the server itself, which may have an old pet to import into it.

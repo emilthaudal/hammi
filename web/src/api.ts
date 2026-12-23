@@ -21,6 +21,11 @@ export function refusal(e: unknown): string | null {
   return e instanceof ApiError && (e.status === 400 || e.status === 429) ? e.message : null;
 }
 
+/** What to say when a start link wasn't accepted. */
+export function startError(e: unknown): string {
+  return e instanceof UnauthorizedError ? "This link doesn't work any more. Ask for a new one." : codeError(e);
+}
+
 /** What to say when a code wasn't accepted. */
 export function codeError(e: unknown): string {
   if (e instanceof UnauthorizedError) return "That code doesn't match a household. Check it and try again.";
@@ -64,6 +69,9 @@ export const api = {
 
   login: (passcode: string, name: string) =>
     request<{ token: string; name: string }>("/api/login", { method: "POST", body: { passcode, name } }),
+
+  /** Throws when a start link doesn't work, or was used too often today. */
+  checkStart: (key: string) => request<void>("/api/start/check", { method: "POST", body: { key } }),
 
   /** Starts a household with the key from a start link. Asking again with the same `token` never makes a second one. */
   start: (start: { key: string; token: string; household: string; name: string; egg: string; tz: string }) =>
