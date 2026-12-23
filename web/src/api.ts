@@ -41,12 +41,13 @@ async function request<T>(path: string, { method = "GET", body, token, sent }: R
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (token) headers.Authorization = `Bearer ${token}`;
 
-  const res = await (sent ??
+  const send = () =>
     fetch(path, {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
-    }));
+    });
+  const res = await (sent?.catch(send) ?? send());
   if (res.status === 401) throw new UnauthorizedError();
   if (!res.ok) {
     const text = await res.text().catch(() => "");

@@ -67,6 +67,8 @@ export function Lcd({ scene, petName = "Hammi", onTouch }: Props) {
     };
     const observer = new ResizeObserver(resize);
     observer.observe(wrap);
+    // The browser gives back an empty canvas after dropping it: paint it again.
+    canvas.addEventListener("contextrestored", resize);
     resize();
     // A game starts on the next frame, not the next tick.
     scene.onModeChange = wake;
@@ -74,6 +76,7 @@ export function Lcd({ scene, petName = "Hammi", onTouch }: Props) {
       scene.onModeChange = undefined;
       clearTimeout(timer);
       cancelAnimationFrame(raf);
+      canvas.removeEventListener("contextrestored", resize);
       observer.disconnect();
     };
   }, [scene]);
