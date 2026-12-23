@@ -931,6 +931,17 @@ async fn a_meadow_belongs_to_one_household() {
 }
 
 #[tokio::test]
+async fn starts_after_a_newer_release_has_migrated() {
+    let (url, pg) = database().await;
+    Server::start(&url, &[]).await.stop().await;
+    sqlx::raw_sql("INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (9999, 'newer', true, '', 0)")
+        .execute(&pg)
+        .await
+        .unwrap();
+    Server::start(&url, &[]).await.stop().await;
+}
+
+#[tokio::test]
 async fn health_needs_postgres() {
     let (url, pg) = database().await;
     let server = Server::start(&url, &[]).await;
