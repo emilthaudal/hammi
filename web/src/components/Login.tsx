@@ -12,6 +12,8 @@ const DEMO: PetView = {
   form: null,
   secretForm: null,
   fur: null,
+  patch: null,
+  habit: null,
   hatchesAt: null,
   ageDays: 0,
   fullness: 100,
@@ -29,6 +31,8 @@ const DEMO: PetView = {
   giftAvailable: false,
   favouriteFood: null,
   eggOffered: false,
+  visitor: null,
+  presentFrom: null,
 };
 
 type Props = {

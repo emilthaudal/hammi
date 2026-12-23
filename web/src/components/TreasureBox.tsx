@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, UnauthorizedError } from "../api";
-import { TREASURES } from "../game/treasures";
+import { FROM_VISITORS, TREASURES } from "../game/treasures";
 import type { FoundTreasure, TreasureId } from "../types";
 import { PixelArt } from "./Icons";
 
@@ -30,7 +30,8 @@ export function TreasureBox({ token, petName, onClose, onUnauthorized }: Props) 
       {found && (
         <>
           <p className="muted small">
-            {found.size} of {TREASURES.length} found. {petName} brings everyone a little gift each day.
+            {found.size} of {TREASURES.length} found. {petName} brings everyone a little gift each day, and some
+            treasures only come with a visitor from the Meadow.
           </p>
           <ul className="treasure-grid">
             {TREASURES.map((t) => {
@@ -48,7 +49,10 @@ export function TreasureBox({ token, petName, onClose, onUnauthorized }: Props) 
                       <span className="muted">found by {f.firstFoundBy}</span>
                     </>
                   ) : (
-                    <strong className="muted">???</strong>
+                    <>
+                      <strong className="muted">???</strong>
+                      {FROM_VISITORS.includes(t.id) && <span className="muted">from a visitor</span>}
+                    </>
                   )}
                 </li>
               );

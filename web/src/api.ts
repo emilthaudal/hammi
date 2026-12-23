@@ -1,4 +1,5 @@
-import type { ActionType, FoodId, FoundTreasure, GameId, GiftResult, Household, MeadowPet, PetCard, PetEvent, PetView, Reaction } from "./types";
+import { TREASURES } from "./game/treasures";
+import type { ActionType, Decoration, FoodId, FoundTreasure, GameId, GiftResult, Household, MeadowPet, PetCard, PetEvent, PetView, Reaction, TreasureId } from "./types";
 
 export class UnauthorizedError extends Error {
   constructor() {
@@ -66,7 +67,10 @@ export const api = {
     }),
 
   /** Throws ApiError with status 409 when today's gift was already claimed. */
-  gift: (token: string) => request<GiftResult>("/api/gift", { method: "POST", token }),
+  gift: (token: string) => request<GiftResult>(`/api/gift?known=${TREASURES.length}`, { method: "POST", token }),
+
+  /** Opens what a visitor from the Meadow left. Throws ApiError with status 409 when someone else already did. */
+  openPresent: (token: string) => request<GiftResult>("/api/present", { method: "POST", token }),
 
   treasures: (token: string) => request<{ items: FoundTreasure[] }>("/api/treasures", { token }),
 
@@ -80,7 +84,11 @@ export const api = {
   /** Everyone the household has raised, first one first. */
   album: (token: string) => request<{ pets: PetCard[] }>("/api/album", { token }),
 
-  meadow: (token: string) => request<{ pets: MeadowPet[] }>("/api/meadow", { token }),
+  meadow: (token: string) => request<{ pets: MeadowPet[]; decorations: Decoration[] }>("/api/meadow", { token }),
+
+  /** Places or moves a treasure in the Meadow, or takes it back when `at` is null. */
+  decorate: (token: string, item: TreasureId, at: [x: number, y: number] | null) =>
+    request<{ decorations: Decoration[] }>("/api/decorate", { method: "POST", token, body: { item, at } }),
 
   meadowDiary: (token: string, pet: number) => request<{ events: PetEvent[] }>(`/api/meadow/${pet}`, { token }),
 

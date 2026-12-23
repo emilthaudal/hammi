@@ -66,6 +66,10 @@ export function HowToPlay({ petName }: { petName: string }) {
           Every day {petName} finds a <strong>little gift</strong> for each of you. Tap the present on the screen to open
           it, and collect them all in the treasure box.
         </p>
+        <p>
+          Once someone lives in the Meadow, they may <strong>drop by</strong> for an hour or two, about once a week, and leave a
+          present for all of you. It waits until one of you opens it.
+        </p>
       </details>
 
       <details>
@@ -79,6 +83,14 @@ export function HowToPlay({ petName }: { petName: string }) {
           forever: never hungry, never sad. Your treasure box stays with you.
         </p>
         <p>Tap the flower in the top corner to visit the Meadow, give out cuddles and read old diaries.</p>
+        <p>
+          Tap <strong>Decorate</strong> there to put your treasures in the grass. Drag them where you like, or take them back. They
+          stay in your treasure box too.
+        </p>
+        <p>
+          A new hamster sometimes <strong>takes after</strong> someone in the Meadow: a favourite food, a patch of colour or a funny
+          little habit.
+        </p>
       </details>
 
       <details>

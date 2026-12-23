@@ -412,21 +412,26 @@ const MARKINGS: Record<Exclude<Fur, "honey">, (s: Spot) => number> = {
 
 const coats = new Map<string, Body>();
 
-/** The body in a fur colour, wearing its things. An unknown colour, from a newer server, looks like honey. */
-export function coat(name: keyof typeof BODIES | keyof typeof ADULTS, fur: Fur | null): Body {
-  const key = `${name} ${fur}`;
+/**
+ * The body in a fur colour, wearing its things, with a `patch` in another colour over one ear if it has that from
+ * someone in the Meadow. An unknown colour, from a newer server, looks like honey.
+ */
+export function coat(name: keyof typeof BODIES | keyof typeof ADULTS, fur: Fur | null, patch: Fur | null = null): Body {
+  const key = `${name} ${fur} ${patch}`;
   const known = coats.get(key);
   if (known) return known;
   const plain = name === "baby" || name === "kid" ? BODIES[name] : ADULTS[name];
   const mark = fur && fur !== "honey" ? MARKINGS[fur] : undefined;
+  const { eyeL, eyeW, eyeY } = plain.face;
   const frames = plain.frames.map((frame, i) => {
     const b = clone(frame);
-    if (mark)
-      b.data.forEach((v, at) => {
-        const [x, y] = [at % b.w, Math.floor(at / b.w)];
-        const ear = v === 1 && y < 3 && Math.abs(x - plain.face.cx) > plain.face.cx - plain.face.eyeL;
-        if (v === 0 || v === 1) b.data[at] = mark({ v, x, y, ear, face: plain.face, h: b.h });
-      });
+    b.data.forEach((v, at) => {
+      if (v !== 0 && v !== 1) return;
+      const [x, y] = [at % b.w, Math.floor(at / b.w)];
+      const ear = v === 1 && y < 3 && Math.abs(x - plain.face.cx) > plain.face.cx - eyeL;
+      if (patch && x < eyeL + eyeW && y < eyeY) b.data[at] = patch === "honey" ? 1 : (TINTS[patch] ?? 1);
+      else if (mark) b.data[at] = mark({ v, x, y, ear, face: plain.face, h: b.h });
+    });
     plain.worn?.[i].forEach(([thing, x, y]) => stamp(b, thing, x, y));
     return b;
   });
@@ -436,9 +441,9 @@ export function coat(name: keyof typeof BODIES | keyof typeof ADULTS, fur: Fur |
 }
 
 /** An adult's body. `secretForm` can be one that only a newer app knows. */
-export function adultBody(p: Pick<PetView, "form" | "secretForm" | "fur">): Body {
+export function adultBody(p: Pick<PetView, "form" | "secretForm" | "fur" | "patch">): Body {
   const name = p.secretForm && p.secretForm in ADULTS ? p.secretForm : (p.form ?? "snuggly");
-  return coat(name, p.fur);
+  return coat(name, p.fur, p.patch);
 }
 
 export const egg = bitmap([
@@ -574,6 +579,8 @@ const cakeRows = (flame: string) => [
 export const cake = [bitmap(cakeRows("....#....")), bitmap(cakeRows("...#....."))];
 
 export const presentLid = bitmap([".##...##.", "#oo#.#oo#", ".##o#o##.", "#########", "#ooo#ooo#", "#########"]);
+/** The lid of what a visitor from the Meadow leaves, with a flower for a bow. */
+export const flowerLid = bitmap(["..##.##..", ".#oo#oo#.", ".#o#+#o#.", "#########", "#ooo#ooo#", "#########"]);
 export const presentBox = bitmap(["#+++#+++#", "#+++#+++#", "#+++#+++#", "#########"]);
 
 export const bubble = bitmap([
@@ -614,6 +621,9 @@ export const butterfly = [bitmap(["##.##", "#+#+#", ".###.", ".#.#."]), bitmap([
 export const bigCloud = bitmap(["....###.....", "..##ooo##...", ".#ooooooo##.", "#oooooooooo#", ".##########."]);
 export const sun = bitmap(["...#...", ".#...#.", "..###..", "#.###.#", "..###..", ".#...#.", "...#..."]);
 export const moon = bitmap([".###..", "..###.", "...###", "...###", "..###.", ".###.."]);
+
+/** A paw at its cheek, for washing its face. */
+export const paw = bitmap([".##.", "#oo#", "#oo#", ".##."]);
 
 // --- Need cues.
 

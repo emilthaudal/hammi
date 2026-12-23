@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use axum::{
-    extract::{FromRequestParts, Path, State},
+    extract::{FromRequestParts, Path, Query, State},
     http::{request::Parts, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -11,8 +11,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::codes::Address;
-use crate::db::{self, Event, Household, Member, PushSub, Treasure, World};
-use crate::game::{Action, ActionKind, Food, Form, Fur, Game, Mood, SecretForm, Stage};
+use crate::db::{self, Decoration, Event, Household, Member, PushSub, Treasure, World};
+use crate::game::{Action, ActionKind, Food, Form, Fur, Game, Mood, Pet, SecretForm, Stage};
 use crate::{gifts, Shared};
 
 pub fn router(state: Shared) -> Router {
@@ -25,12 +25,14 @@ pub fn router(state: Shared) -> Router {
         .route("/api/action", post(action))
         .route("/api/rename", post(rename))
         .route("/api/gift", post(gift))
+        .route("/api/present", post(open_present))
         .route("/api/treasures", get(treasures))
         .route("/api/egg", post(accept_egg))
         .route("/api/album", get(album))
         .route("/api/meadow", get(meadow))
         .route("/api/meadow/{id}", get(meadow_diary))
         .route("/api/meadow/{id}/cuddle", post(meadow_cuddle))
+        .route("/api/decorate", post(decorate))
         .route("/api/push/key", get(push_key))
         .route("/api/push/subscribe", post(subscribe))
         .route("/api/push/unsubscribe", post(unsubscribe))
@@ -96,6 +98,9 @@ pub struct PetView {
     secret_form: Option<SecretForm>,
     /// None in an egg, and for a pet from before there were colours.
     fur: Option<Fur>,
+    /// What it has from someone in the Meadow, once it shows: a patch in this colour, or the habit of this form.
+    patch: Option<Fur>,
+    habit: Option<Form>,
     hatches_at: Option<DateTime<Utc>>,
     age_days: f64,
     fullness: u8,
@@ -115,6 +120,10 @@ pub struct PetView {
     favourite_food: Option<Food>,
     /// A new egg is waiting, whenever the household wants it.
     egg_offered: bool,
+    /// Who is here from the Meadow right now.
+    visitor: Option<PetCard>,
+    /// The name of a visitor whose present is still waiting for someone to open it.
+    present_from: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -126,10 +135,20 @@ struct Celebration {
 async fn view(w: &mut World, member_id: i64) -> ApiResult<PetView> {
     let gift_available = w.pet.stage != Stage::Egg && !w.gift_claimed(member_id).await?;
     let events = w.recent_events().await?;
+    let visitor = match w.pet.visitor(w.now) {
+        Some(id) => pet_card(id, w.elder(id).await?, None),
+        None => None,
+    };
+    let present_from = match w.pet.present_from(w.now) {
+        Some(id) => Some(w.elder(id).await?.name),
+        None => None,
+    };
     let (p, now) = (&w.pet, w.now);
     Ok(PetView {
         id: w.pet_id,
         egg_offered: p.offers_egg(now),
+        visitor,
+        present_from,
         wish: p.wish.map(|w| w.kind),
         favourite_food: p.favourite_food.filter(|_| p.favourite_known),
         celebration: p.celebration(now, w.tz, &w.special_days).map(|(kind, text)| Celebration { kind, text }),
@@ -139,6 +158,8 @@ async fn view(w: &mut World, member_id: i64) -> ApiResult<PetView> {
         form: p.form,
         secret_form: p.secret_form,
         fur: p.fur.filter(|_| p.stage != Stage::Egg),
+        patch: p.patch(),
+        habit: p.habit(),
         hatches_at: p.hatches_at(),
         age_days: p.hatched_at.map_or(0.0, |h| (now - h).num_seconds().max(0) as f64 / 86_400.0),
         fullness: p.fullness.round() as u8,
@@ -277,10 +298,10 @@ struct ActionReq {
 
 /// Refuse something meant for a pet that has moved to the Meadow since. Without an id there is no telling,
 /// so once a pet has moved that is refused too.
-async fn check_pet(w: &mut World, meant: Option<i64>) -> ApiResult<()> {
+fn check_pet(w: &World, meant: Option<i64>) -> ApiResult<()> {
     let stale = match meant {
         Some(id) => id != w.pet_id,
-        None => w.has_meadow().await?,
+        None => w.has_meadow(),
     };
     if stale {
         return Err(conflict(format!("Someone just started a new egg! Say hello to {}.", w.pet.name)));
@@ -306,7 +327,7 @@ async fn action(State(s): State<Shared>, who: Member, Json(req): Json<ActionReq>
         }
     }
     let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
-    check_pet(&mut w, req.pet).await?;
+    check_pet(&w, req.pet)?;
     if matches!(req.kind, ActionKind::Meal | ActionKind::Snack) {
         w.pet.ensure_favourite(rand::random::<f64>());
     }
@@ -331,17 +352,41 @@ struct GiftRes {
     state: PetView,
 }
 
-async fn gift(State(s): State<Shared>, who: Member) -> ApiResult<Json<GiftRes>> {
+/// How many treasures the app can draw. Older versions don't say.
+#[derive(Deserialize)]
+struct Known {
+    known: Option<usize>,
+}
+
+async fn gift(State(s): State<Shared>, who: Member, Query(app): Query<Known>) -> ApiResult<Json<GiftRes>> {
     let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
     if w.pet.stage == Stage::Egg {
         return Err(conflict(format!("{} hasn't hatched yet", w.pet.name)));
     }
     let found: Vec<String> = db::treasures(&mut *w.tx, who.household_id).await?.into_iter().map(|t| t.item).collect();
-    let item = gifts::pick(&found, &mut || rand::random::<f64>());
+    let item = gifts::daily(&found, app.known, &mut || rand::random::<f64>());
     let Some(is_new) = w.claim_gift(who.id, item).await? else {
         return Err(conflict("already opened today's gift"));
     };
     let text = format!("{} found {} for {}", w.pet.name, gifts::pretty_name(item), who.name);
+    w.add_event(w.now, &who.name, &text).await?;
+    let state = view(&mut w, who.id).await?;
+    w.commit().await?;
+    Ok(Json(GiftRes { item, is_new, state }))
+}
+
+/// Open the present that a visitor from the Meadow left for the household.
+async fn open_present(State(s): State<Shared>, who: Member) -> ApiResult<Json<GiftRes>> {
+    let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
+    let Some(visitor) = w.pet.present_from(w.now) else {
+        return Err(conflict("Someone already opened this one."));
+    };
+    let visitor = w.elder(visitor).await?.name;
+    let found: Vec<String> = db::treasures(&mut *w.tx, who.household_id).await?.into_iter().map(|t| t.item).collect();
+    let item = gifts::from_visitor(&found, &mut || rand::random::<f64>());
+    let is_new = w.add_treasure(who.id, item).await?;
+    w.pet.visit.as_mut().expect("just looked at").opened = true;
+    let text = format!("{} opened {visitor}'s present: {}", who.name, gifts::pretty_name(item));
     w.add_event(w.now, &who.name, &text).await?;
     let state = view(&mut w, who.id).await?;
     w.commit().await?;
@@ -369,7 +414,7 @@ struct EggReq {
 async fn accept_egg(State(s): State<Shared>, who: Member, Json(req): Json<EggReq>) -> ApiResult<Json<PetView>> {
     let name = clean_name(&req.name, PET_NAME_MAX)?;
     let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
-    check_pet(&mut w, Some(req.pet)).await?;
+    check_pet(&w, Some(req.pet))?;
     if !w.pet.offers_egg(w.now) {
         return Err(conflict("There's no new egg yet."));
     }
@@ -388,6 +433,7 @@ struct PetCard {
     form: Option<Form>,
     secret_form: Option<SecretForm>,
     fur: Option<Fur>,
+    patch: Option<Fur>,
     hatched_at: DateTime<Utc>,
     moved_at: Option<DateTime<Utc>>,
     favourite_food: Option<Food>,
@@ -400,18 +446,22 @@ struct PetsRes {
 
 async fn hatched_pets(s: &Shared, who: &Member) -> ApiResult<impl Iterator<Item = PetCard>> {
     let pets = db::pets(&s.pool, who.household_id).await?;
-    Ok(pets.into_iter().filter_map(|(id, sqlx::types::Json(p), moved_at)| {
-        Some(PetCard {
-            id,
-            name: p.name,
-            form: p.form,
-            secret_form: p.secret_form,
-            fur: p.fur,
-            hatched_at: p.hatched_at?,
-            moved_at,
-            favourite_food: p.favourite_food.filter(|_| p.favourite_known),
-        })
-    }))
+    Ok(pets.into_iter().filter_map(|(id, sqlx::types::Json(p), moved_at)| pet_card(id, p, moved_at)))
+}
+
+/// None for an egg.
+fn pet_card(id: i64, p: Pet, moved_at: Option<DateTime<Utc>>) -> Option<PetCard> {
+    Some(PetCard {
+        id,
+        patch: p.patch(),
+        name: p.name,
+        form: p.form,
+        secret_form: p.secret_form,
+        fur: p.fur,
+        hatched_at: p.hatched_at?,
+        moved_at,
+        favourite_food: p.favourite_food.filter(|_| p.favourite_known),
+    })
 }
 
 /// Everyone the household has raised. The app works out the forms and colours it has seen from this.
@@ -419,8 +469,45 @@ async fn album(State(s): State<Shared>, who: Member) -> ApiResult<Json<PetsRes>>
     Ok(Json(PetsRes { pets: hatched_pets(&s, &who).await?.collect() }))
 }
 
-async fn meadow(State(s): State<Shared>, who: Member) -> ApiResult<Json<PetsRes>> {
-    Ok(Json(PetsRes { pets: hatched_pets(&s, &who).await?.filter(|p| p.moved_at.is_some()).collect() }))
+#[derive(Serialize)]
+struct MeadowRes {
+    pets: Vec<PetCard>,
+    decorations: Vec<Decoration>,
+}
+
+async fn meadow(State(s): State<Shared>, who: Member) -> ApiResult<Json<MeadowRes>> {
+    Ok(Json(MeadowRes {
+        pets: hatched_pets(&s, &who).await?.filter(|p| p.moved_at.is_some()).collect(),
+        decorations: db::decorations(&s.pool, who.household_id).await?,
+    }))
+}
+
+#[derive(Deserialize)]
+struct DecorateReq {
+    item: String,
+    /// Where it goes, as in `Decoration`. Null takes it back.
+    at: Option<(i16, i16)>,
+}
+
+#[derive(Serialize)]
+struct DecorateRes {
+    decorations: Vec<Decoration>,
+}
+
+/// Place, move or take back one of the household's treasures in the Meadow. The last one to move it wins.
+async fn decorate(State(s): State<Shared>, who: Member, Json(req): Json<DecorateReq>) -> ApiResult<Json<DecorateRes>> {
+    match req.at {
+        Some((x, y)) => {
+            if !(0..=1000).contains(&x) || !(0..=1000).contains(&y) {
+                return Err(bad_request("that's outside the Meadow"));
+            }
+            if !db::place(&s.pool, who.household_id, &Decoration { item: req.item, x, y }).await? {
+                return Err(ApiError(StatusCode::NOT_FOUND, "that one isn't in your treasure box".into()));
+            }
+        }
+        None => db::take_back(&s.pool, who.household_id, &req.item).await?,
+    }
+    Ok(Json(DecorateRes { decorations: db::decorations(&s.pool, who.household_id).await? }))
 }
 
 #[derive(Serialize)]
@@ -455,7 +542,7 @@ const PET_NAME_MAX: usize = 16;
 async fn rename(State(s): State<Shared>, who: Member, Json(req): Json<RenamePetReq>) -> ApiResult<Json<PetView>> {
     let name = clean_name(&req.name, PET_NAME_MAX)?;
     let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
-    check_pet(&mut w, req.pet).await?;
+    check_pet(&w, req.pet)?;
     let old = std::mem::replace(&mut w.pet.name, name.clone());
     w.add_event(w.now, &who.name, &format!("{} renamed {old} to {name}", who.name)).await?;
     let state = view(&mut w, who.id).await?;

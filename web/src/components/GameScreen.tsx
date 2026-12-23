@@ -60,7 +60,7 @@ export function GameScreen({ session, onLogout }: Props) {
   /** Set for a while when the pet is the household's first of its form. */
   const [firstForm, setFirstForm] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const [gift, setGift] = useState<{ item: TreasureId; isNew: boolean } | null>(null);
+  const [gift, setGift] = useState<{ item: TreasureId; isNew: boolean; from: string } | null>(null);
   const [hint, setHint] = useState<GameId | null>(null);
   const busy = useRef(false);
   const latestPet = useRef<PetView | null>(null);
@@ -173,21 +173,26 @@ export function GameScreen({ session, onLogout }: Props) {
     [scene, session.token, fail, update, refresh],
   );
 
-  const claimGift = useCallback(async () => {
-    if (busy.current) return;
+  /** Today's own gift comes first, then the present that a visitor from the Meadow left. */
+  const openGift = useCallback(async () => {
+    const pet = latestPet.current;
+    if (busy.current || !pet) return;
+    const visitor = pet.giftAvailable ? null : pet.presentFrom;
     busy.current = true;
     try {
-      const res = await api.gift(session.token);
+      const res = await (visitor ? api.openPresent(session.token) : api.gift(session.token));
       if (latestPet.current && res.state.id < latestPet.current.id) return;
-      scene.applyGift(res.state, res.item, res.isNew);
+      scene.applyGift(res.state, res.item, res.isNew, visitor !== null);
       update(res.state);
       setToast(null);
       setTimeout(() => {
-        if (latestPet.current?.id === res.state.id) setGift({ item: res.item, isNew: res.isNew });
+        if (latestPet.current?.id === res.state.id) setGift({ item: res.item, isNew: res.isNew, from: visitor ?? pet.name });
       }, GIFT_MESSAGE_DELAY_MS);
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409) refresh();
-      else fail(e);
+      if (e instanceof ApiError && e.status === 409) {
+        await refresh();
+        if (visitor) setToast(e.message);
+      } else fail(e);
     } finally {
       busy.current = false;
     }
@@ -245,7 +250,7 @@ export function GameScreen({ session, onLogout }: Props) {
     if (scene.mode === "picker" || scene.mode === "game") return scene.touch(fx, fy, down);
     if (!down) return;
     if (scene.mode === "stats") return scene.nextStatsPage(false) || scene.setMode("idle");
-    if (scene.hitsPresent(fx, fy)) return claimGift();
+    if (scene.hitsPresent(fx, fy)) return openGift();
     if (scene.hitsEgg(fx, fy)) return setShowEgg(true);
     if (pet) act(pet.id, "pet");
   };
@@ -290,7 +295,7 @@ export function GameScreen({ session, onLogout }: Props) {
   });
 
   if (inMeadow)
-    return <Meadow token={session.token} petName={petName} onClose={leaveMeadow} onUnauthorized={onLogout} />;
+    return <Meadow token={session.token} petName={petName} away={pet?.visitor?.id} onClose={leaveMeadow} onUnauthorized={onLogout} />;
 
   return (
     <main className="game">
@@ -342,20 +347,22 @@ export function GameScreen({ session, onLogout }: Props) {
         )}
         {gift ? (
           <p className="gift-result">
-            {petName} found you {withArticle(treasureName(gift.item))}!{gift.isNew && <span className="new">New!</span>}{" "}
+            {gift.from} {gift.from === petName ? "found" : "brought"} you {withArticle(treasureName(gift.item))}!{gift.isNew && <span className="new">New!</span>}{" "}
             <button type="button" className="link inline" onClick={() => setPanel("treasures")}>
               See treasure box
             </button>
           </p>
         ) : (
-          pet?.giftAvailable &&
-          pet.stage !== "egg" && (
-            <button type="button" className="gift-button" onClick={claimGift}>
+          pet &&
+          pet.stage !== "egg" &&
+          (pet.giftAvailable || pet.presentFrom) && (
+            <button type="button" className="gift-button" onClick={openGift}>
               <span className="badge" aria-hidden="true" />
-              A gift from {petName}! Open it
+              {pet.giftAvailable ? `A gift from ${petName}!` : `${pet.presentFrom} left a present!`} Open it
             </button>
           )
         )}
+        {pet?.visitor && <p className="caption">{pet.visitor.name} is visiting from the Meadow</p>}
         <p className="caption">
           {toast ??
             (latest ? (

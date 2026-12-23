@@ -1,20 +1,31 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { Frame } from "../game/frame";
 import { reducedMotion } from "../game/hammi";
 import { MEADOW_H, type MeadowScene } from "../game/meadow";
 import { paint, PALETTES } from "../game/paint";
+import { treasureName } from "../game/treasures";
+import type { Decoration } from "../types";
 
-type Props = { scene: MeadowScene; selected: number | null; onTap: (pet: number) => void };
+type Props = {
+  scene: MeadowScene;
+  selected: number | null;
+  /** Called with a cell of the world. */
+  onTap: (x: number, y: number) => void;
+  /** Laid over the world, with the size of a cell in CSS pixels. */
+  children?: (cell: number) => ReactNode;
+};
 
 const TICK_MS = 80;
 
 /** The Meadow's screen. It scrolls natively; the canvas stays put and draws the part of the world in view. */
-export function MeadowLcd({ scene, selected, onTap }: Props) {
+export function MeadowLcd({ scene, selected, onTap, children }: Props) {
   const viewRef = useRef<HTMLDivElement>(null);
   const worldRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   /** CSS pixels per cell. */
   const cell = useRef(5);
+  /** The width of the world, to lay the children out again when it changes. */
+  const [, setWidth] = useState(0);
 
   useEffect(() => {
     const view = viewRef.current!;
@@ -39,6 +50,7 @@ export function MeadowLcd({ scene, selected, onTap }: Props) {
       canvas.style.height = `${canvas.height / dpr}px`;
       worldRef.current!.style.width = `max(100%, ${scene.width * cell.current}px)`;
       last = 0;
+      setWidth(scene.width * cell.current);
     };
     const observer = new ResizeObserver(resize);
     observer.observe(view);
@@ -82,13 +94,95 @@ export function MeadowLcd({ scene, selected, onTap }: Props) {
       ref={viewRef}
       onClick={(e) => {
         const rect = worldRef.current!.getBoundingClientRect();
-        const pet = scene.hit((e.clientX - rect.left) / cell.current, (e.clientY - rect.top) / cell.current);
-        if (pet !== null) onTap(pet);
+        onTap((e.clientX - rect.left) / cell.current, (e.clientY - rect.top) / cell.current);
       }}
     >
       <div className="meadow-world" ref={worldRef}>
         <canvas ref={canvasRef} role="img" aria-label="The Meadow" />
+        {children?.(cell.current)}
       </div>
     </div>
+  );
+}
+
+type HandleProps = {
+  scene: MeadowScene;
+  decoration: Decoration;
+  cell: number;
+  held: boolean;
+  onHold: () => void;
+  onMove: (at: [number, number]) => void;
+  onDrop: (at: [number, number]) => void;
+  onTakeBack: () => void;
+};
+
+const STEPS: Record<string, [number, number]> = { ArrowLeft: [-2, 0], ArrowRight: [2, 0], ArrowUp: [0, -2], ArrowDown: [0, 2] };
+
+/** Invisible, over a treasure in the Meadow, to drag it with a finger or move it with the arrow keys. */
+export function DecorationHandle({ scene, decoration, cell, held, onHold, onMove, onDrop, onTakeBack }: HandleProps) {
+  const { item, x, y } = decoration;
+  const [cx, cy] = scene.middleOf(x, y);
+  /** Where the finger went down, relative to the middle, in cells. */
+  const grip = useRef<[number, number] | null>(null);
+  /** Where it was moved to, until that is saved. */
+  const moved = useRef<[number, number] | null>(null);
+
+  const move = (cellX: number, cellY: number) => {
+    const at = scene.spotAt(cellX, cellY);
+    if (at[0] === x && at[1] === y) return;
+    moved.current = at;
+    onMove(at);
+  };
+  const drop = () => {
+    grip.current = null;
+    if (moved.current) onDrop(moved.current);
+    moved.current = null;
+  };
+  const pointer = (e: PointerEvent): [number, number] => {
+    const world = e.currentTarget.parentElement!.getBoundingClientRect();
+    return [(e.clientX - world.left) / cell, (e.clientY - world.top) / cell];
+  };
+  const onKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === "Delete" || e.key === "Backspace") {
+      moved.current = null;
+      return onTakeBack();
+    }
+    const step = STEPS[e.key];
+    if (!step) return;
+    e.preventDefault();
+    move(cx + step[0], cy + step[1]);
+    e.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
+  };
+
+  return (
+    <button
+      type="button"
+      id={`placed-${item}`}
+      className={held ? "decoration held" : "decoration"}
+      style={{ transform: `translate(${cx * cell}px, ${cy * cell}px) translate(-50%, -50%)`, zIndex: held ? 1001 : y }}
+      aria-label={`Move the ${treasureName(item)}`}
+      aria-describedby="decorate-help"
+      onFocus={onHold}
+      onClick={(e) => {
+        e.stopPropagation();
+        onHold();
+      }}
+      onPointerDown={(e) => {
+        if (grip.current) return;
+        e.currentTarget.setPointerCapture(e.pointerId);
+        const [px, py] = pointer(e);
+        grip.current = [px - cx, py - cy];
+        onHold();
+      }}
+      onPointerMove={(e) => {
+        if (!grip.current || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
+        const [px, py] = pointer(e);
+        move(px - grip.current[0], py - grip.current[1]);
+      }}
+      onLostPointerCapture={drop}
+      onKeyDown={onKeyDown}
+      onKeyUp={drop}
+      onBlur={drop}
+    />
   );
 }

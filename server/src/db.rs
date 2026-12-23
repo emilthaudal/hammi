@@ -28,6 +28,14 @@ pub struct Treasure {
     pub first_found_at: DateTime<Utc>,
 }
 
+/// A treasure in the Meadow. `x` and `y` are thousandths of the way from left to right and from the horizon to the front.
+#[derive(Serialize, FromRow)]
+pub struct Decoration {
+    pub item: String,
+    pub x: i16,
+    pub y: i16,
+}
+
 #[derive(FromRow)]
 pub struct PushSub {
     pub endpoint: String,
@@ -71,6 +79,8 @@ pub struct World {
     pub now: DateTime<Utc>,
     pub tz: Tz,
     pub special_days: Vec<SpecialDay>,
+    /// The ids of the household's pets in the Meadow.
+    meadow: Vec<i64>,
     pub pet: Pet,
     pub notify: NotifyState,
 }
@@ -79,7 +89,8 @@ impl World {
     /// Lock the household's pet, bring it up to the present and log what happened meanwhile.
     pub async fn open(pool: &PgPool, clock: &Clock, household_id: i64) -> Result<Self> {
         let mut tx = pool.begin().await?;
-        let sql = "SELECT p.id, p.pet, p.notify, h.tz, h.special_days
+        let sql = "SELECT p.id, p.pet, p.notify, h.tz, h.special_days,
+                       ARRAY(SELECT id FROM pets WHERE household_id = h.id AND moved_to_meadow_at IS NOT NULL ORDER BY id)
                    FROM pets p JOIN households h ON h.id = p.household_id
                    WHERE p.household_id = $1 AND p.moved_to_meadow_at IS NULL
                    FOR UPDATE OF p";
@@ -88,11 +99,11 @@ impl World {
             // The pet moved to the Meadow while we waited for its lock. A second look finds the new egg.
             row = sqlx::query_as(sql).bind(household_id).fetch_optional(&mut *tx).await.context("loading the pet")?;
         }
-        let (pet_id, Json(pet), Json(notify), tz, Json(special_days)): (_, _, _, String, _) =
+        let (pet_id, Json(pet), Json(notify), tz, Json(special_days), meadow): (_, _, _, String, _, _) =
             row.context("the household has no pet")?;
         let tz = tz.parse().map_err(|e| anyhow::anyhow!("household time zone: {e}"))?;
         // Read the clock only now that we have the lock, so time never runs backwards between lock holders.
-        let mut world = World { tx, household_id, pet_id, now: clock.now(), tz, special_days, pet, notify };
+        let mut world = World { tx, household_id, pet_id, now: clock.now(), tz, special_days, meadow, pet, notify };
         world.advance().await?;
         Ok(world)
     }
@@ -100,7 +111,12 @@ impl World {
     async fn advance(&mut self) -> Result<()> {
         let happenings = self.pet.tick(
             self.now,
-            &mut Ctx { tz: self.tz, special_days: &self.special_days, roll: &mut || rand::random::<f64>() },
+            &mut Ctx {
+                tz: self.tz,
+                special_days: &self.special_days,
+                meadow: &self.meadow,
+                roll: &mut || rand::random::<f64>(),
+            },
         );
         let name = self.pet.name.clone();
         for h in &happenings {
@@ -119,6 +135,8 @@ impl World {
                 Happening::Birthday(weeks) => game::birthday_text(&name, *weeks),
                 Happening::SpecialDay(text) => text.clone(),
                 Happening::NewEgg => format!("A new egg turned up beside {name} 🥚"),
+                Happening::TookAfter(line) => line.clone(),
+                Happening::Visited(id) => format!("{} came by from the Meadow to see {name} 🌼", self.elder(*id).await?.name),
                 Happening::Pooped | Happening::Wished(_) => continue,
             };
             self.add_event(self.pet.last_tick, &name, &text).await?;
@@ -144,9 +162,20 @@ impl World {
     }
 
     /// Whether a pet of this household has moved to the Meadow.
-    pub async fn has_meadow(&mut self) -> Result<bool> {
-        let sql = "SELECT EXISTS (SELECT 1 FROM pets WHERE household_id = $1 AND moved_to_meadow_at IS NOT NULL)";
-        Ok(sqlx::query_scalar(sql).bind(self.household_id).fetch_one(&mut *self.tx).await?)
+    pub fn has_meadow(&self) -> bool {
+        !self.meadow.is_empty()
+    }
+
+    /// One of the household's pets in the Meadow.
+    pub async fn elder(&mut self, id: i64) -> Result<Pet> {
+        let Json(pet) =
+            sqlx::query_scalar("SELECT pet FROM pets WHERE household_id = $1 AND id = $2 AND moved_to_meadow_at IS NOT NULL")
+                .bind(self.household_id)
+                .bind(id)
+                .fetch_one(&mut *self.tx)
+                .await
+                .context("loading a pet from the Meadow")?;
+        Ok(pet)
     }
 
     /// Move the pet to the Meadow for good and carry on with a new egg.
@@ -158,7 +187,10 @@ impl World {
             .bind(self.pet_id)
             .execute(&mut *self.tx)
             .await?;
+        self.meadow.push(self.pet_id);
+        let elder = self.elder(self.meadow[rand::random_range(0..self.meadow.len())]).await?;
         self.pet = self.pet.successor(egg_name, self.now, rand::random());
+        self.pet.take_after(&elder, &mut || rand::random::<f64>());
         self.notify = NotifyState::default();
         self.pet_id = setup::lay_egg(&mut self.tx, self.household_id, &self.pet).await?;
         self.add_event(self.now, who, &format!("{who} found a little egg and named it {} 🥚", self.pet.name)).await
@@ -211,6 +243,11 @@ impl World {
         if claimed.rows_affected() == 0 {
             return Ok(None);
         }
+        Ok(Some(self.add_treasure(member_id, item).await?))
+    }
+
+    /// Put a treasure in the household's box. Returns whether it is the first of its kind.
+    pub async fn add_treasure(&mut self, member_id: i64, item: &str) -> Result<bool> {
         let count: i32 = sqlx::query_scalar(
             "INSERT INTO treasures (household_id, item, count, first_found_by, first_found_at) VALUES ($1, $2, 1, $3, $4)
              ON CONFLICT (household_id, item) DO UPDATE SET count = treasures.count + 1
@@ -222,7 +259,7 @@ impl World {
         .bind(self.now)
         .fetch_one(&mut *self.tx)
         .await?;
-        Ok(Some(count == 1))
+        Ok(count == 1)
     }
 
     /// Log `name` in with a new token, creating the member the first time. Returns the member's name, which may have
@@ -364,6 +401,27 @@ pub async fn treasures(db: impl PgExecutor<'_>, household_id: i64) -> Result<Vec
     .bind(household_id)
     .fetch_all(db)
     .await?)
+}
+
+pub async fn decorations(pool: &PgPool, household_id: i64) -> Result<Vec<Decoration>> {
+    let sql = "SELECT item, x, y FROM decorations WHERE household_id = $1 ORDER BY item";
+    Ok(sqlx::query_as(sql).bind(household_id).fetch_all(pool).await?)
+}
+
+/// Place or move a treasure in the household's Meadow. Returns false if the household doesn't have it.
+pub async fn place(pool: &PgPool, household_id: i64, d: &Decoration) -> Result<bool> {
+    let sql = "INSERT INTO decorations (household_id, item, x, y)
+               SELECT household_id, item, $3, $4 FROM treasures WHERE household_id = $1 AND item = $2
+               ON CONFLICT (household_id, item) DO UPDATE SET x = excluded.x, y = excluded.y";
+    let placed = sqlx::query(sql).bind(household_id).bind(&d.item).bind(d.x).bind(d.y).execute(pool).await?;
+    Ok(placed.rows_affected() == 1)
+}
+
+/// Take a treasure back from the Meadow. It never left the treasure box.
+pub async fn take_back(pool: &PgPool, household_id: i64, item: &str) -> Result<()> {
+    let sql = "DELETE FROM decorations WHERE household_id = $1 AND item = $2";
+    sqlx::query(sql).bind(household_id).bind(item).execute(pool).await?;
+    Ok(())
 }
 
 /// Save a device's subscription. A device that was subscribed before moves to this member and household.

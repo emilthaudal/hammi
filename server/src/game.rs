@@ -27,6 +27,12 @@ const NEW_EGG_AFTER: Duration = Duration::days(14);
 /// How long a woken-up Hammi stays awake with nobody doing anything, by lights on / off.
 const DOZE_OFF_LIGHTS_ON: Duration = Duration::minutes(10);
 const DOZE_OFF_LIGHTS_OFF: Duration = Duration::minutes(5);
+/// How often a new egg takes after someone in the Meadow.
+const TRAIT_CHANCE: f64 = 0.6;
+const VISIT_LASTS: Duration = Duration::hours(2);
+/// At least this long between two visits; with the chance below that makes about one a week.
+const VISIT_GAP: Duration = Duration::days(4);
+const VISIT_CHANCE_PER_MINUTE: f64 = 1.0 / 1500.0;
 
 /// A configured date to celebrate every year, e.g. a birthday.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +65,8 @@ impl SpecialDay {
 pub struct Ctx<'a> {
     pub tz: Tz,
     pub special_days: &'a [SpecialDay],
+    /// The ids of the household's pets in the Meadow, who may come to visit.
+    pub meadow: &'a [i64],
     /// Uniform random number in [0, 1).
     pub roll: &'a mut dyn FnMut() -> f64,
 }
@@ -67,6 +75,34 @@ pub struct Ctx<'a> {
 pub struct Wish {
     pub kind: ActionKind,
     pub until: DateTime<Utc>,
+}
+
+/// The latest visit from the Meadow. There is only ever one, and the next has to wait until its present is opened,
+/// so neither visits nor presents pile up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Visit {
+    /// The visiting pet's id.
+    pub visitor: i64,
+    pub until: DateTime<Utc>,
+    /// The present it leaves behind has been opened.
+    pub opened: bool,
+}
+
+/// One small way in which a pet is like someone in the Meadow. Only for looks and fun, never a stat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Trait {
+    Food(Food),
+    /// A patch in the elder's colour over one ear. The pet's own `fur` stays what it is.
+    Patch(Fur),
+    /// The little habit that goes with the elder's form.
+    Habit(Form),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakesAfter {
+    pub name: String,
+    pub what: Trait,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -230,6 +266,11 @@ pub struct Pet {
     /// Hammi dozes off again after a quiet spell.
     #[serde(default)]
     pub groggy_since: Option<DateTime<Utc>>,
+    /// None for a pet that takes after nobody, and for every pet from before family traits.
+    #[serde(default)]
+    pub takes_after: Option<TakesAfter>,
+    #[serde(default)]
+    pub visit: Option<Visit>,
 }
 
 /// Something that happened during a tick, for the event log and notifications.
@@ -244,6 +285,10 @@ pub enum Happening {
     Birthday(u32),
     SpecialDay(String),
     NewEgg,
+    /// A family trait shows for the first time; the line for the diary.
+    TookAfter(String),
+    /// The pet with this id came by from the Meadow.
+    Visited(i64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -418,6 +463,8 @@ impl Pet {
             favourite_food: None,
             favourite_known: false,
             groggy_since: None,
+            takes_after: None,
+            visit: None,
         }
     }
 
@@ -442,8 +489,92 @@ impl Pet {
 
     /// The egg that takes this pet's place, found by whoever accepted it.
     pub fn successor(&self, name: String, now: DateTime<Utc>, roll: f64) -> Pet {
-        // This pet already marked today's special day, if there is one.
-        Pet { name, egg_found_at: Some(now), last_local_date: self.last_local_date, ..Pet::new(now, roll) }
+        // This pet already marked today's special day, if there is one. A visitor's present waits for the new pet.
+        let mut egg = Pet {
+            name,
+            egg_found_at: Some(now),
+            last_local_date: self.last_local_date,
+            visit: self.visit.clone(),
+            ..Pet::new(now, roll)
+        };
+        egg.end_visit(now);
+        egg
+    }
+
+    /// Perhaps take after `elder`, from the Meadow, in one small way. `roll` yields uniform numbers in [0, 1).
+    pub fn take_after(&mut self, elder: &Pet, roll: &mut dyn FnMut() -> f64) {
+        if roll() >= TRAIT_CHANCE {
+            return;
+        }
+        let patch = elder.fur.unwrap_or(Fur::Honey);
+        let ways: Vec<Trait> = [
+            elder.favourite_food.filter(|_| elder.favourite_known).map(Trait::Food),
+            (self.fur != Some(patch)).then_some(Trait::Patch(patch)),
+            elder.form.map(Trait::Habit),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let Some(&what) = ways.get((roll() * ways.len() as f64) as usize) else { return };
+        if let Trait::Food(food) = what {
+            self.favourite_food = Some(food);
+        }
+        self.takes_after = Some(TakesAfter { name: elder.name.clone(), what });
+    }
+
+    /// The patch over its ear, once hatched.
+    pub fn patch(&self) -> Option<Fur> {
+        match self.takes_after.as_ref()?.what {
+            Trait::Patch(fur) if self.stage != Stage::Egg => Some(fur),
+            _ => None,
+        }
+    }
+
+    /// The habit it has from someone in the Meadow, once it is old enough.
+    pub fn habit(&self) -> Option<Form> {
+        match self.takes_after.as_ref()?.what {
+            Trait::Habit(form) if matches!(self.stage, Stage::Kid | Stage::Adult) => Some(form),
+            _ => None,
+        }
+    }
+
+    /// The one line about a patch or a habit, for the moment it starts to show.
+    fn trait_line(&self) -> Option<String> {
+        let (name, elder) = (&self.name, &self.takes_after.as_ref()?.name);
+        if let Some(fur) = self.patch() {
+            let colour = match fur {
+                Fur::Honey => "honey-coloured",
+                Fur::Snow => "snow white",
+                Fur::Cocoa => "cocoa brown",
+                Fur::Marmalade => "marmalade orange",
+                Fur::Cookie => "cookie grey",
+                Fur::Midnight => "midnight blue",
+            };
+            return Some(format!("{name} has a {colour} patch over one ear, the colour of {elder} 💛"));
+        }
+        let habit = match self.habit()? {
+            Form::Chonky => "stuffs its cheeks now and then",
+            Form::Zoomy => "loves a sudden little dash",
+            Form::Fluffy => "likes to wash its face",
+            Form::Snuggly => "blows a little heart now and then",
+        };
+        Some(format!("{name} {habit}, just like {elder} 💛"))
+    }
+
+    /// Who is here from the Meadow right now.
+    pub fn visitor(&self, now: DateTime<Utc>) -> Option<i64> {
+        self.visit.as_ref().filter(|v| v.until > now && self.stage != Stage::Egg).map(|v| v.visitor)
+    }
+
+    /// Who left a present that nobody has opened yet.
+    pub fn present_from(&self, now: DateTime<Utc>) -> Option<i64> {
+        self.visit.as_ref().filter(|v| v.until <= now && !v.opened && self.stage != Stage::Egg).map(|v| v.visitor)
+    }
+
+    fn end_visit(&mut self, at: DateTime<Utc>) {
+        if let Some(visit) = &mut self.visit {
+            visit.until = visit.until.min(at);
+        }
     }
 
     /// What Hammi is celebrating today, if anything: (kind, text) with kind "special" or "birthday".
@@ -494,6 +625,9 @@ impl Pet {
                 self.stage = Stage::Baby;
                 self.hatched_at = Some(at);
                 out.push(Happening::Hatched);
+                if self.patch().is_some() {
+                    out.extend(self.trait_line().map(Happening::TookAfter));
+                }
             }
             return;
         }
@@ -529,10 +663,10 @@ impl Pet {
             if !sleepy {
                 self.groggy_since = None;
             } else if at - last >= doze_after {
-                self.fall_asleep(night, out);
+                self.fall_asleep(night, at, out);
             }
         } else if night || self.energy < 10.0 {
-            self.fall_asleep(night, out);
+            self.fall_asleep(night, at, out);
         }
 
         if self.wish.is_some_and(|w| w.until <= at) {
@@ -556,6 +690,15 @@ impl Pet {
             out.push(Happening::Wished(kind));
         }
 
+        // Early enough in the day, and with enough energy, to be over before Hammi sleeps.
+        let free = self.visit.as_ref().is_none_or(|v| v.opened && at - v.until >= VISIT_GAP);
+        let up = !self.asleep && !self.lights_off && self.groggy_since.is_none() && self.energy > 30.0;
+        if !ctx.meadow.is_empty() && free && up && (9..18).contains(&hour) && (ctx.roll)() < VISIT_CHANCE_PER_MINUTE {
+            let visitor = ctx.meadow[((ctx.roll)() * ctx.meadow.len() as f64) as usize];
+            self.visit = Some(Visit { visitor, until: at + VISIT_LASTS, opened: false });
+            out.push(Happening::Visited(visitor));
+        }
+
         let before = self.poops_due.len();
         self.poops_due.retain(|due| *due > at);
         for _ in self.poops_due.len()..before {
@@ -570,6 +713,9 @@ impl Pet {
             if self.stage == Stage::Baby && age >= Duration::hours(KID_AT_HOURS) {
                 self.stage = Stage::Kid;
                 out.push(Happening::Grew(Stage::Kid));
+                if self.habit().is_some() {
+                    out.extend(self.trait_line().map(Happening::TookAfter));
+                }
             } else if self.stage == Stage::Kid && age >= Duration::hours(ADULT_AT_HOURS) {
                 self.stage = Stage::Adult;
                 self.form = Some(self.adult_form());
@@ -587,11 +733,12 @@ impl Pet {
         }
     }
 
-    fn fall_asleep(&mut self, night: bool, out: &mut Vec<Happening>) {
+    fn fall_asleep(&mut self, night: bool, at: DateTime<Utc>, out: &mut Vec<Happening>) {
         self.asleep = true;
         self.napping = !night;
         self.groggy_since = None;
         self.wish = None;
+        self.end_visit(at);
         out.push(Happening::FellAsleep);
     }
 
@@ -628,7 +775,11 @@ impl Pet {
             if !self.favourite_known {
                 self.favourite_known = true;
                 let food = self.favourite_food.unwrap().plural();
-                outcome.discovery = Some(format!("found out {}'s favourite food is {food}!", self.name));
+                let elder = match &self.takes_after {
+                    Some(TakesAfter { name, what: Trait::Food(_) }) => format!(", just like {name}'s"),
+                    _ => String::new(),
+                };
+                outcome.discovery = Some(format!("found out {}'s favourite food is {food}{elder}!", self.name));
             }
         }
         let granted = outcome.log.is_some() || outcome.reaction == "love";
@@ -731,6 +882,7 @@ impl Pet {
             ActionKind::Lights => {
                 self.lights_off = !self.lights_off;
                 if self.lights_off {
+                    self.end_visit(now);
                     Outcome::quiet("lights_off")
                 } else {
                     Outcome::quiet("lights_on")
@@ -764,7 +916,7 @@ mod tests {
     impl Pet {
         /// Tick with no wishes and no special days.
         fn t(&mut self, now: DateTime<Utc>) -> Vec<Happening> {
-            self.tick(now, &mut Ctx { tz: TZ, special_days: &[], roll: &mut || 1.0 })
+            self.tick(now, &mut Ctx { tz: TZ, special_days: &[], meadow: &[], roll: &mut || 1.0 })
         }
 
         fn a(&mut self, kind: ActionKind, won: u8, poop_delay: i64, now: DateTime<Utc>) -> Outcome {
@@ -818,7 +970,7 @@ mod tests {
     #[test]
     fn wishes_appear_by_day_fade_and_can_be_granted() {
         let mut p = hatched(noon());
-        let events = p.tick(noon() + Duration::minutes(2), &mut Ctx { tz: TZ, special_days: &[], roll: &mut || 0.0 });
+        let events = p.tick(noon() + Duration::minutes(2), &mut Ctx { tz: TZ, special_days: &[], meadow: &[], roll: &mut || 0.0 });
         assert!(matches!(events.as_slice(), [Happening::Wished(ActionKind::Snack)]));
         let fun = p.fun;
         let o = p.a(ActionKind::Snack, 0, 0, noon() + Duration::minutes(2));
@@ -832,7 +984,7 @@ mod tests {
         assert!(p.wish.is_none(), "wishes fade quietly");
 
         let mut p = hatched(noon() + Duration::hours(9)); // 21:00, outside wish hours
-        p.tick(noon() + Duration::hours(9) + Duration::minutes(5), &mut Ctx { tz: TZ, special_days: &[], roll: &mut || 0.0 });
+        p.tick(noon() + Duration::hours(9) + Duration::minutes(5), &mut Ctx { tz: TZ, special_days: &[], meadow: &[], roll: &mut || 0.0 });
         assert!(p.wish.is_none());
     }
 
@@ -850,7 +1002,7 @@ mod tests {
         let days = SpecialDay::parse_list("06-02|Happy birthday, love! 💐; bad; 13-40|nope");
         assert_eq!(days.len(), 1);
         let mut p = hatched(noon());
-        let events = p.tick(noon() + Duration::days(1), &mut Ctx { tz: TZ, special_days: &days, roll: &mut || 1.0 });
+        let events = p.tick(noon() + Duration::days(1), &mut Ctx { tz: TZ, special_days: &days, meadow: &[], roll: &mut || 1.0 });
         assert!(events.contains(&Happening::SpecialDay("Happy birthday, love! 💐".into())));
         assert_eq!(p.celebration(noon() + Duration::days(1), TZ, &days).unwrap().0, "special");
     }
@@ -1015,7 +1167,7 @@ mod tests {
         let mut p = hatched(noon());
         p.care.plays = 20;
         let mut json = serde_json::to_value(&p).unwrap();
-        for new in ["secret_form", "fur"] {
+        for new in ["secret_form", "fur", "takes_after", "visit"] {
             json.as_object_mut().unwrap().remove(new);
         }
         for new in ["wishes", "cosy_nights", "foods", "games"] {
@@ -1024,6 +1176,117 @@ mod tests {
         let mut p: Pet = serde_json::from_value(json).unwrap();
         p.t(noon() + Duration::hours(97));
         assert_eq!((p.form, p.secret_form, p.fur), (Some(Form::Zoomy), None, None));
+        assert_eq!((p.takes_after, p.visit), (None, None));
+    }
+
+    /// Tick with someone in the Meadow who comes by at every chance. Returns how many visits began.
+    fn visits(p: &mut Pet, now: DateTime<Utc>) -> usize {
+        let events = p.tick(now, &mut Ctx { tz: TZ, special_days: &[], meadow: &[7], roll: &mut || 0.0 });
+        events.iter().filter(|h| **h == Happening::Visited(7)).count()
+    }
+
+    #[test]
+    fn visits_never_pile_up_and_the_present_waits() {
+        let mut p = hatched(noon());
+        assert_eq!(visits(&mut p, noon() + Duration::minutes(5)), 1);
+        assert_eq!((p.visitor(p.last_tick), p.present_from(p.last_tick)), (Some(7), None));
+        assert_eq!(visits(&mut p, noon() + Duration::hours(3)), 0);
+        assert_eq!((p.visitor(p.last_tick), p.present_from(p.last_tick)), (None, Some(7)));
+        assert_eq!(visits(&mut p, noon() + Duration::days(60)), 0, "nobody else before the present is opened");
+        assert_eq!(p.present_from(p.last_tick), Some(7));
+
+        p.visit.as_mut().unwrap().opened = true;
+        assert_eq!(p.present_from(p.last_tick), None);
+        assert_eq!(visits(&mut p, noon() + Duration::days(120)), 1, "one present is all that waits after a long time away");
+
+        // A new egg keeps the present for later.
+        let mut egg = p.successor("Pip".into(), p.last_tick, 0.0);
+        assert_eq!(egg.present_from(egg.last_tick), None);
+        egg.t(p.last_tick + Duration::minutes(6));
+        assert_eq!(egg.present_from(egg.last_tick), Some(7));
+    }
+
+    #[test]
+    fn nobody_visits_a_sleeping_hammi_or_stays_when_the_lights_go_out() {
+        let mut p = hatched(noon());
+        p.a(ActionKind::Lights, 0, 0, noon());
+        assert_eq!(visits(&mut p, noon() + Duration::minutes(30)), 0);
+        p.a(ActionKind::Lights, 0, 0, p.last_tick);
+        assert_eq!(visits(&mut p, noon() + Duration::minutes(40)), 1);
+        p.a(ActionKind::Lights, 0, 0, p.last_tick);
+        p.a(ActionKind::Lights, 0, 0, p.last_tick);
+        assert_eq!((p.visitor(p.last_tick), p.present_from(p.last_tick)), (None, Some(7)), "it went home");
+
+        let mut p = hatched(noon());
+        visits(&mut p, noon() + Duration::minutes(5));
+        p.energy = 10.0;
+        p.t(noon() + Duration::minutes(10));
+        assert!(p.asleep && p.visitor(p.last_tick).is_none() && p.present_from(p.last_tick).is_some());
+
+        let mut p = hatched(noon());
+        let night = noon() + Duration::hours(11);
+        p.t(night);
+        p.a(ActionKind::Pet, 0, 0, night);
+        assert_eq!(visits(&mut p, night + Duration::hours(4)), 0, "not at night, not even awake");
+    }
+
+    #[test]
+    fn a_visit_is_a_surprise_of_about_once_a_week() {
+        use rand::{rngs::StdRng, RngExt, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(1);
+        let (mut p, mut seen) = (hatched(noon()), 0);
+        for hour in 1..24 * 7 * 100 {
+            let mut ctx = Ctx { tz: TZ, special_days: &[], meadow: &[7, 8], roll: &mut || rng.random() };
+            let events = p.tick(noon() + Duration::hours(hour), &mut ctx);
+            seen += events.iter().filter(|h| matches!(h, Happening::Visited(_))).count();
+            if p.present_from(p.last_tick).is_some() {
+                p.visit.as_mut().unwrap().opened = true;
+            }
+            p.energy = p.energy.max(50.0);
+        }
+        assert!((80..=120).contains(&seen), "{seen} visits in 100 weeks");
+    }
+
+    #[test]
+    fn an_egg_takes_after_someone_in_one_small_way_at_most() {
+        let mut elder = hatched(noon());
+        (elder.name, elder.form, elder.fur) = ("Stella".into(), Some(Form::Fluffy), Some(Fur::Midnight));
+        (elder.favourite_food, elder.favourite_known) = (Some(Food::Corn), true);
+        let raise = |elder: &Pet, which: f64| {
+            let mut p = Pet::new(noon(), 0.3);
+            let mut rolls = [0.0, which].into_iter();
+            p.take_after(elder, &mut || rolls.next().unwrap());
+            p.find_egg(noon());
+            assert_eq!((p.patch(), p.habit(), p.fur), (None, None, Some(Fur::Snow)), "a surprise, and its own colour");
+            let events = p.t(noon() + Duration::hours(100));
+            let told: Vec<String> =
+                events.into_iter().filter_map(|h| if let Happening::TookAfter(line) = h { Some(line) } else { None }).collect();
+            (p, told)
+        };
+
+        let (mut p, told) = raise(&elder, 0.0);
+        assert!(told.is_empty());
+        p.ensure_favourite(0.0);
+        (p.asleep, p.fullness) = (false, 50.0);
+        let corn = Action { kind: ActionKind::Meal, won: 0, game: Game::Leftright, food: Some(Food::Corn) };
+        let line = p.act(corn, 90, p.last_tick).discovery.unwrap();
+        assert_eq!(line, "found out Hammi's favourite food is corn, just like Stella's!");
+
+        let (p, told) = raise(&elder, 0.5);
+        assert_eq!((p.patch(), p.habit(), p.fur), (Some(Fur::Midnight), None, Some(Fur::Snow)));
+        assert_eq!(told, ["Hammi has a midnight blue patch over one ear, the colour of Stella 💛"]);
+
+        let (p, told) = raise(&elder, 0.99);
+        assert_eq!((p.patch(), p.habit()), (None, Some(Form::Fluffy)));
+        assert_eq!(told, ["Hammi likes to wash its face, just like Stella 💛"]);
+
+        // Nothing to see in a patch of its own colour, and nobody tells what the elder's favourite would have been.
+        (elder.fur, elder.favourite_known) = (Some(Fur::Snow), false);
+        assert_eq!(raise(&elder, 0.0).0.habit(), Some(Form::Fluffy));
+
+        let mut p = Pet::new(noon(), 0.3);
+        p.take_after(&elder, &mut || TRAIT_CHANCE);
+        assert_eq!(p.takes_after, None);
     }
 
     /// How one made-up household looks after its first egg.
@@ -1047,7 +1310,7 @@ mod tests {
             let mut now = noon();
             while p.stage != Stage::Adult {
                 now += Duration::minutes(10);
-                p.tick(now, &mut Ctx { tz: TZ, special_days: &[], roll });
+                p.tick(now, &mut Ctx { tz: TZ, special_days: &[], meadow: &[], roll });
                 let hour = now.with_timezone(&TZ).hour();
                 if p.asleep && hour == 21 && now.minute() == 50 && roll() < self.lights {
                     p.a(ActionKind::Lights, 0, 0, now);
