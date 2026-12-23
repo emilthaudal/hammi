@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, ApiError, UnauthorizedError } from "../api";
+import { flushSync } from "react-dom";
+import { api, ApiError, refusal, UnauthorizedError } from "../api";
 import { GAMES } from "../game/games/common";
 import { Scene } from "../game/scene";
 import { treasureName, withArticle } from "../game/treasures";
@@ -57,6 +58,7 @@ export function GameScreen({ session, onLogout }: Props) {
   const [hint, setHint] = useState<GameId | null>(null);
   const busy = useRef(false);
   const latestPet = useRef<PetView | null>(null);
+  const meadowButton = useRef<HTMLButtonElement>(null);
   const petName = pet?.name ?? "Hammi";
 
   useEffect(() => {
@@ -151,10 +153,13 @@ export function GameScreen({ session, onLogout }: Props) {
     busy.current = true;
     try {
       const res = await api.gift(session.token);
+      if (latestPet.current && res.state.id < latestPet.current.id) return;
       scene.applyGift(res.state, res.item, res.isNew);
       update(res.state);
       setToast(null);
-      setTimeout(() => setGift({ item: res.item, isNew: res.isNew }), GIFT_MESSAGE_DELAY_MS);
+      setTimeout(() => {
+        if (latestPet.current?.id === res.state.id) setGift({ item: res.item, isNew: res.isNew });
+      }, GIFT_MESSAGE_DELAY_MS);
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) refresh();
       else fail(e);
@@ -172,7 +177,7 @@ export function GameScreen({ session, onLogout }: Props) {
         setShowEgg(false);
         await refresh();
         setToast(e.message);
-      } else return "Couldn't start the egg. Try again in a moment.";
+      } else return refusal(e) ?? "Couldn't start the egg. Try again in a moment.";
     }
     return null;
   };
@@ -227,7 +232,7 @@ export function GameScreen({ session, onLogout }: Props) {
     const handle = (down: boolean) => (e: KeyboardEvent) => {
       const button = KEYS[e.key];
       const target = e.target as HTMLElement | null;
-      if (!button || showSettings || showEgg || inMeadow || target?.closest("input, textarea, button")) return;
+      if (!button || inMeadow || document.querySelector("dialog[open]") || target?.closest("input, textarea, button")) return;
       if (down && e.repeat) return e.preventDefault();
       e.preventDefault();
       pressRef.current(button, down);
@@ -240,9 +245,12 @@ export function GameScreen({ session, onLogout }: Props) {
       window.removeEventListener("keydown", onDown);
       window.removeEventListener("keyup", onUp);
     };
-  }, [showSettings, showEgg, inMeadow]);
+  }, [inMeadow]);
 
-  const leaveMeadow = useCallback(() => setInMeadow(false), []);
+  const leaveMeadow = useCallback(() => {
+    flushSync(() => setInMeadow(false));
+    meadowButton.current?.focus();
+  }, []);
   const closeEgg = useCallback(() => setShowEgg(false), []);
 
   const latest = pet?.events[0];
@@ -261,7 +269,7 @@ export function GameScreen({ session, onLogout }: Props) {
 
   return (
     <main className="game">
-      <button type="button" className="corner to-meadow" onClick={() => setInMeadow(true)}>
+      <button type="button" ref={meadowButton} className="corner to-meadow" onClick={() => setInMeadow(true)}>
         <PixelIcon id="meadow" />
         <span>Meadow</span>
       </button>

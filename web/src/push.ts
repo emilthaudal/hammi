@@ -31,13 +31,13 @@ async function registration() {
   return (await navigator.serviceWorker?.getRegistration()) ?? null;
 }
 
-export async function pushStatus(): Promise<PushStatus> {
+/** Throws when this device has notifications but the server can't be told which household they are for. */
+export async function pushStatus(token: string): Promise<PushStatus> {
   if (isIos() && !isStandalone()) return "needs-install";
   if (!supported()) return "unsupported";
   if (!(await serverKey())) return "unconfigured";
   if (Notification.permission === "denied") return "denied";
-  const sub = await (await registration())?.pushManager.getSubscription();
-  return sub ? "on" : "off";
+  return (await movePush(token)) ? "on" : "off";
 }
 
 function keyBytes(base64url: string): Uint8Array<ArrayBuffer> {
@@ -62,11 +62,12 @@ export async function enablePush(token: string): Promise<PushStatus> {
   return "on";
 }
 
-/** If this device gets notifications, make them come from the household it just logged in to. */
-export async function movePush(token: string) {
-  if (!supported() || Notification.permission !== "granted") return;
+/** If this device gets notifications, make them come from the household it is logged in to. Returns whether it does. */
+export async function movePush(token: string): Promise<boolean> {
+  if (!supported() || Notification.permission !== "granted") return false;
   const sub = await (await registration())?.pushManager.getSubscription();
   if (sub) await api.subscribe(token, sub.toJSON());
+  return !!sub;
 }
 
 export async function disablePush(token: string): Promise<PushStatus> {

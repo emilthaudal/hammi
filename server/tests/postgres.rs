@@ -558,6 +558,10 @@ async fn control_characters_are_a_bad_request() {
         assert_eq!(server.post("", "login", json!({ "passcode": "a", "name": bad })).await.0, 400);
         assert_eq!(server.post(&token, "rename", json!({ "name": bad })).await.0, 400);
     }
+    for unseen in ["\u{200B}", "\u{2800} \u{3164}", "\u{2067}\u{2069}", "\u{FE0F}\u{E0020}"] {
+        assert_eq!(server.post(&token, "rename", json!({ "name": unseen })).await.0, 400, "{unseen:?}");
+    }
+    assert_eq!(server.post(&token, "rename", json!({ "name": "👩\u{200D}🚀 Bo" })).await.0, 200);
 }
 
 /// Add a household with an adult pet.
@@ -798,6 +802,15 @@ async fn the_live_pet_is_offered_an_egg_quietly_and_moves_with_everything() {
     assert_eq!(diary[0]["text"], "Emil cuddled Nibbles (×2)");
     assert_eq!(diary[1]["text"], "Emil walked Nibbles to the Meadow 🌼");
     assert_eq!(server.get(&token, "treasures").await, treasures);
+    sqlx::query("INSERT INTO events (household_id, pet_id, at, who, text) SELECT $1, $2, now(), 'Emil', 'n ' || n FROM generate_series(1, 600) n")
+        .bind(household)
+        .bind(id)
+        .execute(&pg)
+        .await
+        .unwrap();
+    let diary = server.get(&token, &format!("meadow/{id}")).await["events"].clone();
+    assert_eq!((diary.as_array().unwrap().len(), &diary[0]["text"]), (500, &json!("n 600")));
+    assert_eq!(lines(id).await, kept + 601, "the answer is capped, the diary isn't");
 
     // Once hatched, the new pet has no second gift today and doesn't announce the special day again.
     sqlx::query(
@@ -869,7 +882,7 @@ async fn accepting_twice_at_once_gives_one_egg() {
     accepted.sort();
     assert_eq!(accepted, [200, 409], "{results:?}");
     for (i, status, text) in &results {
-        assert!(*status == 200 || (*status == 409 && *i < 6 && text.contains("Say hello to Pip")), "{i}: {status} {text}");
+        assert!(*status == 200 || (*status == 409 && text.contains("Say hello to Pip")), "{i}: {status} {text}");
     }
     let pets: Vec<(i64, bool, Value)> =
         sqlx::query_as("SELECT id, moved_to_meadow_at IS NULL, pet FROM pets WHERE household_id = $1 ORDER BY id")
@@ -880,14 +893,12 @@ async fn accepting_twice_at_once_gives_one_egg() {
     let [(_, false, _), (egg, true, pip)] = pets.as_slice() else { panic!("{pets:?}") };
     assert!(pip["name"].as_str().unwrap().starts_with("Pip"));
 
-    // Late actions for the old pet never reach the new one, not even as an egg; old apps still work.
-    for (path, body) in [("action", json!({ "type": "pet", "pet": id })), ("rename", json!({ "name": "Late", "pet": id })), ("egg", json!({ "name": "Late", "pet": id }))] {
+    // Late actions for the old pet never reach the new one, not even as an egg, and neither does anything that doesn't say which pet it means.
+    for (path, body) in [("action", json!({ "type": "pet", "pet": id })), ("rename", json!({ "name": "Late", "pet": id })), ("egg", json!({ "name": "Late", "pet": id })), ("action", json!({ "type": "pet" })), ("rename", json!({ "name": "Late" }))] {
         assert_eq!(servers[0].post(&tokens[0], path, body).await.0, 409);
     }
     assert_eq!(servers[0].post(&tokens[0], "egg", json!({ "name": "Early", "pet": egg })).await.0, 409, "not two weeks old");
-    for body in [json!({ "type": "pet" }), json!({ "type": "pet", "pet": egg })] {
-        assert_eq!(servers[0].post(&tokens[0], "action", body).await.1["reaction"], "love");
-    }
+    assert_eq!(servers[0].post(&tokens[0], "action", json!({ "type": "pet", "pet": egg })).await.1["reaction"], "love");
     assert_eq!(active_pet(&pg, household).await.1["name"], pip["name"]);
 }
 
@@ -920,6 +931,35 @@ async fn health_needs_postgres() {
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)"))).execute(&admin).await.unwrap();
     let res = reqwest::get(format!("{}/api/health", server.base)).await.unwrap();
     assert_eq!(res.status(), 503);
+}
+
+#[tokio::test]
+async fn static_files_are_cached_by_kind_and_never_faked() {
+    let (url, _) = database().await;
+    let web = tempfile::tempdir().unwrap();
+    std::fs::create_dir(web.path().join("assets")).unwrap();
+    std::fs::write(web.path().join("index.html"), "<!doctype html>").unwrap();
+    std::fs::write(web.path().join("sw.js"), "// sw").unwrap();
+    std::fs::write(web.path().join("assets/index-abc.js"), "x".repeat(5000)).unwrap();
+    let server = Server::start(&url, &[("STATIC_DIR", web.path().to_str().unwrap())]).await;
+    let get = async |path: &str| {
+        let req = reqwest::Client::new().get(format!("{}{path}", server.base)).header("accept-encoding", "gzip");
+        let res = req.send().await.unwrap();
+        let header = |name: &str| res.headers().get(name).map_or("", |v| v.to_str().unwrap()).to_string();
+        assert_eq!(header("x-content-type-options"), "nosniff", "{path}");
+        assert_eq!(header("referrer-policy"), "no-referrer", "{path}");
+        assert!(header("content-security-policy").contains("frame-ancestors 'none'"), "{path}");
+        (res.status().as_u16(), header("cache-control"), header("content-encoding"))
+    };
+    let answer = |status: u16, cache: &str, encoding: &str| (status, cache.to_string(), encoding.to_string());
+
+    assert_eq!(get("/assets/index-abc.js").await, answer(200, "public, max-age=31536000, immutable", "gzip"));
+    assert_eq!(get("/assets/gone.js").await, answer(404, "no-cache", ""));
+    for path in ["/", "/index.html", "/sw.js", "/somewhere/else"] {
+        assert_eq!(get(path).await, answer(200, "no-cache", ""), "{path}");
+    }
+    assert_eq!(get("/api/health").await, answer(200, "", ""));
+    server.stop().await;
 }
 
 /// Run an admin command and return its output.
@@ -967,9 +1007,23 @@ async fn admin_commands_make_and_list_households() {
 
     server.post(&token, "household", json!({ "name": "Farmors hus" })).await;
     server.post("", "code", json!({ "code": "WRNG-CQDE" })).await;
+
+    // A new code replaces the old one, here and in the first household, and nobody is logged out.
+    let first = server.login("secret-code", "Emil").await;
+    let renew = async |id: &str| admin(&url, &["new-code", id]).await.unwrap().split_once("Code:   ").unwrap().1.lines().next().unwrap().to_string();
+    let check = async |code: &str| server.post("", "code", json!({ "code": code })).await.0;
+    let codes = [renew(rows[1][0]).await, renew(rows[0][0]).await];
+    assert_eq!((check(code).await, check("secret-code").await), (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED));
+    assert_eq!(server.post("", "code", json!({ "code": codes[0] })).await.1["members"], json!(["Mormor", "Morfar"]));
+    assert_eq!(server.get(&token, "household").await, json!({ "name": "Farmors hus", "code": codes[0] }));
+    assert_eq!(server.get(&first, "household").await, json!({ "name": "Home", "code": codes[1] }));
+    assert!(admin(&url, &["new-code", "999"]).await.unwrap_err().contains("no household 999"));
+    for bad in [&["new-code"][..], &["new-code", "Home"]] {
+        admin(&url, bad).await.unwrap_err();
+    }
     let log = server.log();
     assert!(log.contains("listening"));
-    for secret in [code, &code.replace('-', ""), "WRNG", "secret-code", &token, "Mormor", "Morfar", "Farmor"] {
+    for secret in [code, &codes[0], &codes[1], &code.replace('-', ""), "WRNG", "secret-code", &token, "Mormor", "Morfar", "Farmor"] {
         assert!(!log.contains(secret), "{secret} is in the log:\n{log}");
     }
 }
@@ -1048,8 +1102,34 @@ async fn wrong_codes_are_limited() {
     // At home the right code still works, and so does everyone who is logged in.
     assert_eq!(guess("secret-code", "192.0.2.1", "10.0.0.1").await, 200);
     assert_eq!(server.get(&token, "state").await["stage"], "egg");
-    for _ in 0..10 {
+    for _ in 0..60 {
         assert_eq!(guess("wrong", "192.0.2.1", "10.0.0.1").await, 401);
     }
     assert_eq!(guess("secret-code", "192.0.2.1", "10.0.0.1").await, 429, "but not for guessing");
+}
+
+#[tokio::test]
+async fn wrong_codes_do_not_stop_others_at_a_shared_address() {
+    let (url, _pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let client = reqwest::Client::new();
+    let guess = |code: &str, real_ip: &str| {
+        let req = client.post(format!("{}/api/code", server.base)).header("x-real-ip", real_ip).json(&json!({ "code": code }));
+        async move { req.send().await.unwrap().status().as_u16() }
+    };
+    // Cloudflare's own address.
+    for _ in 0..20 {
+        assert_eq!(guess("wrong", "2606:4700:3030::ac43:a2a1").await, 401);
+    }
+    assert_eq!(guess("secret-code", "2606:4700:3030::ac43:a2a1").await, 200);
+
+    // More right codes at once than wrong ones are allowed, with one wrong code left.
+    for _ in 0..9 {
+        assert_eq!(guess("wrong", "198.51.100.1").await, 401);
+    }
+    let mut right = tokio::task::JoinSet::new();
+    for _ in 0..30 {
+        right.spawn(guess("secret-code", "198.51.100.1"));
+    }
+    assert_eq!(right.join_all().await, [200; 30]);
 }

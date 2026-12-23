@@ -5,6 +5,7 @@ import { MeadowScene } from "../game/meadow";
 import type { MeadowPet, PetEvent } from "../types";
 import { DiaryList } from "./LogPanel";
 import { MeadowLcd } from "./MeadowLcd";
+import { Sheet } from "./Sheet";
 
 type Props = { token: string; petName: string; onClose: () => void; onUnauthorized: () => void };
 
@@ -18,6 +19,7 @@ export function Meadow({ token, petName, onClose, onUnauthorized }: Props) {
   const [selected, setSelected] = useState<number | null>(null);
   const [diary, setDiary] = useState<PetEvent[] | null>(null);
   const busy = useRef(false);
+  const page = useRef<HTMLElement>(null);
   const scene = useMemo(() => new MeadowScene(pets), [pets]);
   const pet = pets.find((p) => p.id === selected);
 
@@ -49,10 +51,13 @@ export function Meadow({ token, petName, onClose, onUnauthorized }: Props) {
   }, [token, selected, onUnauthorized]);
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !document.querySelector("dialog[open]") && onClose();
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
+
+  // The button that opened this is gone, so focus starts here.
+  useEffect(() => page.current?.focus(), []);
 
   const cuddle = async (id: number) => {
     scene.cuddle(id);
@@ -72,7 +77,7 @@ export function Meadow({ token, petName, onClose, onUnauthorized }: Props) {
   };
 
   return (
-    <main className="meadow">
+    <main className="meadow" ref={page} tabIndex={-1}>
       <header>
         <h1>The Meadow</h1>
         <button type="button" className="link" onClick={onClose}>
@@ -80,7 +85,7 @@ export function Meadow({ token, petName, onClose, onUnauthorized }: Props) {
         </button>
       </header>
       <MeadowLcd scene={scene} selected={selected} onTap={setSelected} />
-      {status && (
+      {status && !pet && (
         <p className="caption" role="status">
           {status}
         </p>
@@ -92,8 +97,13 @@ export function Meadow({ token, petName, onClose, onUnauthorized }: Props) {
         </p>
       )}
       {pet && (
-        <section className="card meadow-card" aria-label={pet.name}>
-          <h2>{pet.name}</h2>
+        <Sheet labelledBy="resident" className="meadow-card" onClose={() => setSelected(null)}>
+          <header>
+            <h2 id="resident">{pet.name}</h2>
+            <button type="button" className="link" onClick={() => setSelected(null)}>
+              Close
+            </button>
+          </header>
           <p className="muted small">
             A {pet.form} hamster, raised {DATES.formatRange(new Date(pet.hatchedAt), new Date(pet.movedAt))}
           </p>
@@ -104,21 +114,25 @@ export function Meadow({ token, petName, onClose, onUnauthorized }: Props) {
           <button type="button" className="btn wide" onClick={() => cuddle(pet.id)}>
             Cuddle {pet.name}
           </button>
+          {status && (
+            <p className="error" role="status">
+              {status}
+            </p>
+          )}
           <div className="log">
             <h3>Diary</h3>
             {diary && <DiaryList events={diary} />}
           </div>
-        </section>
+        </Sheet>
       )}
       {pets.length > 0 && (
         <nav className="residents" aria-label="Who lives here">
-          {!pet && <p className="caption">Tap someone to say hello.</p>}
+          <p className="caption">Tap someone to say hello.</p>
           {pets.map((p) => (
             <button
               key={p.id}
               type="button"
               className="chip"
-              aria-pressed={p.id === selected}
               onClick={() => setSelected(p.id)}
             >
               {p.name}

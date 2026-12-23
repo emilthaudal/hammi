@@ -46,10 +46,14 @@ export function App() {
       saveSession(s);
       setSession(s);
       dropInvite();
-      movePush(s.token).catch(() => undefined);
     },
     [dropInvite],
   );
+
+  // After logging in, and again each time the app opens in case it failed. Settings shows it when it keeps failing.
+  useEffect(() => {
+    if (session) movePush(session.token).catch(() => undefined);
+  }, [session]);
 
   const logout = useCallback(() => {
     clearSession();

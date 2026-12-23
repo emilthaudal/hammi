@@ -28,11 +28,28 @@ pub async fn new_household(name: &str, tz: &str) -> Result<()> {
     setup::lay_egg(&mut tx, id, &Pet::new(Utc::now())).await?;
     tx.commit().await?;
 
+    print_invite(id, &name, &code);
+    Ok(())
+}
+
+/// Replaces a household's code. Everyone who is logged in stays logged in.
+pub async fn new_code(id: &str) -> Result<()> {
+    let id: i64 = id.parse().context("the household's id is a number, see `hammi-server households`")?;
+    let code = codes::generate();
+    let name: Option<String> = sqlx::query_scalar("UPDATE households SET code = $1 WHERE id = $2 RETURNING name")
+        .bind(&code)
+        .bind(id)
+        .fetch_optional(&pool().await?)
+        .await?;
+    print_invite(id, &name.with_context(|| format!("there is no household {id}"))?, &code);
+    Ok(())
+}
+
+fn print_invite(id: i64, name: &str, code: &str) {
     let host = env_or("PUBLIC_URL", "https://hammi.thaudal.com");
-    println!("Household {id}: {name} ({tz})");
+    println!("Household {id}: {name}");
     println!("Code:   {code}");
     println!("Invite: {}/#join={code}", host.trim_end_matches('/'));
-    Ok(())
 }
 
 pub async fn households() -> Result<()> {

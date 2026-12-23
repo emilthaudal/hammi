@@ -48,7 +48,7 @@ impl NotifyState {
                 Happening::Grew(Stage::Adult) => format!("{name} is all grown up! 🎉"),
                 Happening::Grew(_) => format!("{name} grew up a little! 🎉"),
                 // The second birthday comes in the same minute; one push says both.
-                Happening::Birthday(_) if happenings.contains(&Happening::NewEgg) => continue,
+                Happening::Birthday(2) if happenings.contains(&Happening::NewEgg) => continue,
                 Happening::NewEgg => format!("{} There's a new egg too, whenever you like 🥚", birthday_text(name, 2)),
                 Happening::Birthday(weeks) => birthday_text(name, *weeks),
                 Happening::SpecialDay(text) => text.clone(),
@@ -124,6 +124,14 @@ mod tests {
         n.record(&hungry_pet(), &[Happening::Birthday(2), Happening::NewEgg]);
         let bodies: Vec<String> = n.due(&hungry_pet(), at(12), TZ).into_iter().map(|note| note.body).collect();
         assert_eq!(bodies, ["Hammi is 2 weeks old today! 🎂 There's a new egg too, whenever you like 🥚"]);
+    }
+
+    #[test]
+    fn a_later_birthday_in_the_same_catch_up_keeps_its_push() {
+        let mut n = NotifyState::default();
+        n.record(&hungry_pet(), &[Happening::Birthday(2), Happening::NewEgg, Happening::Birthday(3)]);
+        let bodies: Vec<String> = n.due(&hungry_pet(), at(12), TZ).into_iter().map(|note| note.body).collect();
+        assert_eq!(bodies[1..], ["Hammi is 3 weeks old today! 🎂"]);
     }
 
     #[test]
