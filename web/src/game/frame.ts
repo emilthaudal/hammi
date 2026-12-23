@@ -2,7 +2,7 @@
 export const W = 48;
 export const H = 32;
 
-/** 0 = unlit, 1 = mid grey, 2 = dark, and from 3 the tints of the fur colours. */
+/** 0 = unlit, 1 = mid grey, 2 = dark, and from 3 the tints in `Palette`. */
 export type Shade = number;
 
 export class Frame {
@@ -31,9 +31,10 @@ export class Frame {
 /** A small image; -1 marks a transparent pixel. */
 export type Bitmap = { w: number; h: number; data: Int8Array };
 
-const CHARS: Record<string, number> = { ".": -1, o: 0, "+": 1, "#": 2, w: 3, y: 5 };
+const CHARS: Record<string, number> = { ".": -1, o: 0, "+": 1, "#": 2, w: 3, c: 4, y: 8, p: 9, r: 10, l: 11 };
 
-/** Parses rows where `.` is transparent, `o` unlit (opaque), `+` mid, `#` dark, `w` white and `y` golden. */
+/** Parses rows where `.` is transparent, `o` unlit (opaque), `+` mid, `#` dark, `w` white, `c` brown, `y` golden, `p` pink, `r` red
+ * and `l` lavender. */
 export function bitmap(rows: string[]): Bitmap {
   const w = rows[0].length;
   const data = new Int8Array(w * rows.length);

@@ -229,19 +229,19 @@ const blossomRows = (feet: string) => [
 ];
 const petals = bitmap([
   "........#####........",
-  "..###..#wwwww#..###..",
-  ".#www..#w+++w#..www#.",
-  ".#w+.............+w#.",
+  "..###..#ppppp#..###..",
+  ".#ppp..#pwwwp#..ppp#.",
+  ".#pw.............wp#.",
   ".###.............###.",
-  "#ww+.............+ww#",
-  "#w+...............+w#",
-  "#ww...............ww#",
+  "#ppw.............wpp#",
+  "#pw...............wp#",
+  "#pp...............pp#",
   ".##...............##.",
-  "#ww...............ww#",
-  "#ww+.............+ww#",
-  ".#www...........www#.",
+  "#pp...............pp#",
+  "#ppw.............wpp#",
+  ".#ppp...........ppp#.",
   "..###...........###..",
-  "..#++...........++#..",
+  "..#ww...........ww#..",
   "...##...........##...",
 ]);
 
@@ -273,13 +273,13 @@ const dreamyRows = [
 const nightcap: Hat = {
   bmp: bitmap([
     "....####....",
-    "..##++oo##..",
-    ".#oo++oo++#.",
-    ".#oo++###+#.",
-    "#+oo++#..##.",
-    "#+oo++#.#oo#",
-    "#########oo#",
-    "#ooooooo###.",
+    "..##llww##..",
+    ".#wwllwwll#.",
+    ".#wwll###l#.",
+    "#lwwll#..##.",
+    "#lwwll#.#ww#",
+    "#########ww#",
+    "#wwwwwww###.",
     "#########...",
   ]),
   x: 4,
@@ -316,15 +316,15 @@ const curiousRows = (feet: string) => [
   feet,
 ];
 const glasses = bitmap([".###.....###.", "#www#...#www#", "#www#####www#", "#www#...#www#", "#www#...#www#", ".###.....###."]);
-const scarf = bitmap(["#+++++++++++#", ".####+++####.", "....#+++#....", ".....###....."]);
+const scarf = bitmap(["#rrrrrrrrrrr#", ".####rrr####.", "....#rrr#....", ".....###....."]);
 const explorerHat: Hat = {
   bmp: bitmap([
     "..##...##..",
-    ".#++###++#.",
-    ".#+++++++#.",
+    ".#cc###cc#.",
+    ".#ccccccc#.",
     ".#wwwwwww#.",
     "###########",
-    "#+++++++++#",
+    "#ccccccccc#",
     ".#########.",
   ]),
   x: 5,
@@ -359,8 +359,8 @@ const starryRows = (feet: string) =>
   ].map((row) => "....." + row);
 /** Flies out behind it, on the left. */
 const cape = [
-  bitmap(["....##", "..##+#", "##+++#", "#++++#", ".#+++#", "..####"]),
-  bitmap(["....##", "...#+#", "..#++#", ".#+++#", "#++++#", "######"]),
+  bitmap(["....##", "..##r#", "##rrr#", "#rrrr#", ".#rrr#", "..####"]),
+  bitmap(["....##", "...#r#", "..#rr#", ".#rrr#", "#rrrr#", "######"]),
 ];
 const star = [
   bitmap(["....#....", "####y####", "#yyyyyyy#", ".##yyy##.", ".#yy#yy#.", ".##...##."]),
@@ -383,7 +383,7 @@ export const ADULTS: Record<Form | SecretForm, Body> = { chonky, zoomy, fluffy, 
 // --- Fur colours. Each has its own tint and its own markings, so they also differ without the tint.
 
 /** The tints' shades in a frame; see `PALETTES`. */
-export const TINTS = { snow: 3, cocoa: 4, marmalade: 5, cookie: 6, midnight: 7 } as const;
+export const TINTS = { snow: 3, cocoa: 4, marmalade: 5, cookie: 6, midnight: 7, honey: 8 } as const;
 
 /** Where a fur pixel is, for the markings. */
 type Spot = { v: number; x: number; y: number; ear: boolean; face: Face; h: number };
@@ -392,8 +392,9 @@ type Spot = { v: number; x: number; y: number; ear: boolean; face: Face; h: numb
 const muzzle = ({ x, y, face }: Spot) => ((x - face.cx) / (face.cx - face.eyeL + 1.6)) ** 2 + ((y - face.mouthY + 0.8) / 3.1) ** 2 < 1;
 const tummy = ({ x, y, face, h }: Spot) => ((x - face.cx) / 4.6) ** 2 + ((y - h + 2) / 3.6) ** 2 < 1;
 
-/** The shade of each fur pixel, from its shade in `honey`. */
-const MARKINGS: Record<Exclude<Fur, "honey">, (s: Spot) => number> = {
+/** The shade of each fur pixel, from its shade in a pet from before the colours. */
+const MARKINGS: Record<Fur, (s: Spot) => number> = {
+  honey: (s) => (s.v === 1 ? TINTS.honey : 0),
   snow: (s) => (s.ear ? 1 : TINTS.snow),
   cocoa: (s) => (s.v === 0 && (muzzle(s) || tummy(s)) ? 0 : TINTS.cocoa),
   marmalade: (s) => {
@@ -414,14 +415,15 @@ const coats = new Map<string, Body>();
 
 /**
  * The body in a fur colour, wearing its things, with a `patch` in another colour over one ear if it has that from
- * someone in the Meadow. An unknown colour, from a newer server, looks like honey.
+ * someone in the Meadow. An unknown colour, from a newer server, looks like a
+ * pet from before the colours.
  */
 export function coat(name: keyof typeof BODIES | keyof typeof ADULTS, fur: Fur | null, patch: Fur | null = null): Body {
   const key = `${name} ${fur} ${patch}`;
   const known = coats.get(key);
   if (known) return known;
   const plain = name === "baby" || name === "kid" ? BODIES[name] : ADULTS[name];
-  const mark = fur && fur !== "honey" ? MARKINGS[fur] : undefined;
+  const mark = fur ? MARKINGS[fur] : undefined;
   const { eyeL, eyeW, eyeY } = plain.face;
   const frames = plain.frames.map((frame, i) => {
     const b = clone(frame);
@@ -429,7 +431,7 @@ export function coat(name: keyof typeof BODIES | keyof typeof ADULTS, fur: Fur |
       if (v !== 0 && v !== 1) return;
       const [x, y] = [at % b.w, Math.floor(at / b.w)];
       const ear = v === 1 && y < 3 && Math.abs(x - plain.face.cx) > plain.face.cx - eyeL;
-      if (patch && x < eyeL + eyeW && y < eyeY) b.data[at] = patch === "honey" ? 1 : (TINTS[patch] ?? 1);
+      if (patch && x < eyeL + eyeW && y < eyeY) b.data[at] = TINTS[patch] ?? 1;
       else if (mark) b.data[at] = mark({ v, x, y, ear, face: plain.face, h: b.h });
     });
     plain.worn?.[i].forEach(([thing, x, y]) => stamp(b, thing, x, y));
