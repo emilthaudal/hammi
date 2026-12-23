@@ -149,6 +149,44 @@ h2 {
   font-size: 0.85rem;
 }
 
+/* The two steps of the egg sheet lie on top of each other and share their rows. */
+.egg-sheet {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto auto;
+  row-gap: 16px;
+}
+
+.egg-step {
+  grid-area: 1 / 1 / 4 / 2;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: subgrid;
+  align-items: start;
+}
+
+.egg-step[inert] {
+  visibility: hidden;
+}
+
+.egg-step .btn.wide,
+.egg-step .btn.wide + .btn.wide {
+  margin-top: 0;
+}
+
+/* The question sits by its buttons, with the egg in the room above it. */
+.egg-step > div:has(svg) {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.egg-step svg {
+  width: 56px;
+  height: 64px;
+  margin: auto;
+}
+
 .egg-line svg {
   width: 21px;
   height: 24px;

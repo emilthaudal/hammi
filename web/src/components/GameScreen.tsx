@@ -180,7 +180,7 @@ export function GameScreen({ session, onLogout }: Props) {
     const visitor = pet.giftAvailable ? null : pet.presentFrom;
     busy.current = true;
     try {
-      const res = await (visitor ? api.openPresent(session.token) : api.gift(session.token));
+      const res = await (visitor ? api.openPresent(session.token) : api.gift(session.token, pet.id));
       if (latestPet.current && res.state.id < latestPet.current.id) return;
       scene.applyGift(res.state, res.item, res.isNew, visitor !== null);
       update(res.state);
@@ -207,7 +207,11 @@ export function GameScreen({ session, onLogout }: Props) {
         setShowEgg(false);
         await refresh();
         setToast(e.message);
-      } else return refusal(e) ?? "Couldn't start the egg. Try again in a moment.";
+      } else {
+        // The answer can get lost after the pet moved. Then the new state brings the farewell and closes the sheet.
+        await api.state(session.token).then(update, () => undefined);
+        if (latestPet.current?.id === petId) return refusal(e) ?? "Couldn't start the egg. Try again in a moment.";
+      }
     }
     return null;
   };

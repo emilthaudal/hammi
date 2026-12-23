@@ -66,8 +66,8 @@ export const api = {
       body: { type, pet, ...extra },
     }),
 
-  /** Throws ApiError with status 409 when today's gift was already claimed. */
-  gift: (token: string) => request<GiftResult>(`/api/gift?known=${TREASURES.length}`, { method: "POST", token }),
+  /** Throws ApiError with status 409 when today's gift was already claimed, or `pet` has moved to the Meadow. */
+  gift: (token: string, pet: number) => request<GiftResult>("/api/gift", { method: "POST", token, body: { pet, known: TREASURES.length } }),
 
   /** Opens what a visitor from the Meadow left. Throws ApiError with status 409 when someone else already did. */
   openPresent: (token: string) => request<GiftResult>("/api/present", { method: "POST", token }),

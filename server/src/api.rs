@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use axum::{
-    extract::{FromRequestParts, Path, Query, State},
+    extract::{FromRequestParts, Path, State},
     http::{request::Parts, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -352,19 +352,24 @@ struct GiftRes {
     state: PetView,
 }
 
-/// How many treasures the app can draw. Older versions don't say.
-#[derive(Deserialize)]
-struct Known {
+#[derive(Default, Deserialize)]
+struct GiftReq {
+    /// As in `ActionReq`.
+    pet: Option<i64>,
+    /// How many treasures the app can draw. Older versions don't say.
     known: Option<usize>,
 }
 
-async fn gift(State(s): State<Shared>, who: Member, Query(app): Query<Known>) -> ApiResult<Json<GiftRes>> {
+/// Older versions of the app send no body at all.
+async fn gift(State(s): State<Shared>, who: Member, req: Option<Json<GiftReq>>) -> ApiResult<Json<GiftRes>> {
+    let Json(req) = req.unwrap_or_default();
     let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
+    check_pet(&w, req.pet)?;
     if w.pet.stage == Stage::Egg {
         return Err(conflict(format!("{} hasn't hatched yet", w.pet.name)));
     }
     let found: Vec<String> = db::treasures(&mut *w.tx, who.household_id).await?.into_iter().map(|t| t.item).collect();
-    let item = gifts::daily(&found, app.known, &mut || rand::random::<f64>());
+    let item = gifts::daily(&found, req.known, &mut || rand::random::<f64>());
     let Some(is_new) = w.claim_gift(who.id, item).await? else {
         return Err(conflict("already opened today's gift"));
     };

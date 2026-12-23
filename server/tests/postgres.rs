@@ -775,7 +775,9 @@ async fn the_live_pet_is_offered_an_egg_quietly_and_moves_with_everything() {
     };
     let (_, before, notify) = active_pet(&pg, household).await;
     assert_eq!((lines(id).await, &notify["pending"], &notify["last_sent"]), (199, &json!([]), &Value::Null));
-    assert_eq!(server.post(&token, "gift", json!({})).await.0, 200);
+    // An old version of the app sends no body.
+    let gift = reqwest::Client::new().post(format!("{}/api/gift", server.base)).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(gift.status(), 200);
     let treasures = server.get(&token, "treasures").await;
 
     for bad in ["", "   ", "seventeen letters"] {
@@ -834,6 +836,13 @@ async fn the_live_pet_is_offered_an_egg_quietly_and_moves_with_everything() {
     assert_eq!(state["celebration"]["text"], "Hooray!");
     let texts: Vec<&str> = state["events"].as_array().unwrap().iter().map(|e| e["text"].as_str().unwrap()).collect();
     assert_eq!(texts, ["Pip hatched!", "Emil found a little egg and named it Pip 🥚"]);
+
+    // Someone who still has today's gift gets it from the new pet, if they say so.
+    let maja = server.login("a", "Maja").await;
+    for stale in [json!({}), json!({ "pet": id })] {
+        assert_eq!(server.post(&maja, "gift", stale).await.0, 409);
+    }
+    assert_eq!(server.post(&maja, "gift", json!({ "pet": state["id"] })).await.0, 200);
     assert_eq!(stored().await, frozen);
 }
 
@@ -1112,9 +1121,11 @@ async fn a_long_downtime_brings_one_visit_and_one_present() {
 
     // Everyone still has today's own gift, and nobody comes back within days.
     for (server, token) in servers.iter().zip(&tokens) {
-        assert_eq!(server.get(token, "state").await["giftAvailable"], true);
-        assert_eq!(server.post(token, "gift?known=24", json!({})).await.0, 200);
-        assert_eq!(server.post(token, "gift?known=24", json!({})).await.0, 409);
+        let state = server.get(token, "state").await;
+        assert_eq!(state["giftAvailable"], true);
+        let gift = json!({ "pet": state["id"], "known": 24 });
+        assert_eq!(server.post(token, "gift", gift.clone()).await.0, 200);
+        assert_eq!(server.post(token, "gift", gift).await.0, 409);
     }
     assert_eq!(visits().await, 1);
 }
@@ -1204,6 +1215,17 @@ async fn decorating_together_never_loses_a_treasure() {
     assert_eq!(servers[0].get(&bo, "meadow").await["decorations"], json!([]));
     assert_eq!(servers[0].get(&tokens[0], "meadow").await["decorations"], left);
     assert_eq!(servers[0].get(&tokens[0], "treasures").await, treasures);
+}
+
+#[tokio::test]
+async fn starts_after_a_newer_release_has_migrated() {
+    let (url, pg) = database().await;
+    Server::start(&url, &[]).await.stop().await;
+    sqlx::raw_sql("INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (9999, 'newer', true, '', 0)")
+        .execute(&pg)
+        .await
+        .unwrap();
+    Server::start(&url, &[]).await.stop().await;
 }
 
 #[tokio::test]

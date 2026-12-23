@@ -1,4 +1,6 @@
 import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { NEST_EGG_ROWS } from "../game/sprites";
+import { PixelArt } from "./Icons";
 import { Sheet } from "./Sheet";
 
 const READ_MS = 600;
@@ -18,20 +20,31 @@ export function EggSheet({ petName, onAccept, onClose }: Props) {
   const [error, setError] = useState<string | null>(null);
   const eggName = name.trim();
 
-  // Moving can't be undone, so a double tap on Continue, or holding Enter, must not answer the next question.
-  // Only a press that began a moment after it appeared counts.
+  // Moving can't be undone, so tapping on after Continue, or holding Enter, must not answer the next question.
+  // Only a press that began a moment after it appeared counts, and a press that came too soon starts the wait again.
+  // The layout helps too: "Not yet" takes the place of Continue, and "Yes" is never where Continue was.
   const askedAt = useRef(0);
   const pressedAt = useRef<number | null>(null);
+  const deliberate = () => {
+    const now = performance.now();
+    // A screen reader can click without any press before it.
+    const ok = (pressedAt.current ?? now) - askedAt.current >= READ_MS;
+    pressedAt.current = null;
+    if (!ok) askedAt.current = now;
+    return ok;
+  };
+
+  const nameRef = useRef<HTMLInputElement>(null);
+  const notYetRef = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
     askedAt.current = performance.now();
     pressedAt.current = null;
+    // Without scrolling, so nothing moves under the finger.
+    if (confirming) notYetRef.current?.focus({ preventScroll: true });
+    else if (error) nameRef.current?.focus();
   }, [confirming]);
-  // A screen reader can click without any press before it.
-  const deliberate = () => (pressedAt.current ?? performance.now()) - askedAt.current >= READ_MS;
 
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!confirming) return setConfirming(true);
+  const accept = async () => {
     if (!deliberate()) return;
     setBusy(true);
     const refused = await onAccept(eggName);
@@ -40,23 +53,15 @@ export function EggSheet({ petName, onAccept, onClose }: Props) {
     if (refused) setConfirming(false);
   };
 
-  const notYet = (
-    <button
-      type="button"
-      className="btn secondary wide"
-      autoFocus={confirming}
-      onClick={() => {
-        if (!confirming || deliberate()) onClose();
-      }}
-    >
-      Not yet
-    </button>
-  );
-
+  // Both steps are always there, in the same rows, so the sheet keeps its size and place.
   return (
-    <Sheet labelledBy="egg-title" className="dialog" onClose={onClose}>
+    <Sheet labelledBy={confirming ? "egg-confirm-title" : "egg-title"} className="dialog" onClose={onClose}>
       <form
-        onSubmit={submit}
+        className="egg-sheet"
+        onSubmit={(e: FormEvent) => {
+          e.preventDefault();
+          setConfirming(true);
+        }}
         onPointerDownCapture={() => {
           pressedAt.current = performance.now();
         }}
@@ -65,16 +70,8 @@ export function EggSheet({ petName, onAccept, onClose }: Props) {
           else if (e.key === "Enter") e.preventDefault();
         }}
       >
-        {confirming ? (
-          <>
-            <h2 id="egg-title">Move {petName} to the Meadow?</h2>
-            <p>
-              {petName} moves for everyone in your household, and {eggName}'s egg starts hatching right away. {petName} stays in
-              the Meadow for good.
-            </p>
-          </>
-        ) : (
-          <>
+        <div className="egg-step" inert={confirming}>
+          <div>
             <h2 id="egg-title">A new egg is waiting</h2>
             <p>
               {petName} is all grown up. If you'd like to raise this egg, {petName} moves to the Meadow: happy there forever,
@@ -85,24 +82,42 @@ export function EggSheet({ petName, onAccept, onClose }: Props) {
               <label htmlFor="egg-name">Name for the new hamster</label>
               <input
                 id="egg-name"
+                ref={nameRef}
                 value={name}
                 maxLength={16}
                 autoComplete="off"
                 onChange={(e) => setName(e.target.value)}
               />
             </div>
-          </>
-        )}
-        {error && (
-          <p className="error" role="alert">
-            {error}
-          </p>
-        )}
-        {confirming && notYet}
-        <button key={String(confirming)} type="submit" className="btn wide" disabled={!eggName || busy}>
-          {confirming ? `Yes, move ${petName}` : "Continue"}
-        </button>
-        {!confirming && notYet}
+            {error && (
+              <p className="error" role="alert">
+                {error}
+              </p>
+            )}
+          </div>
+          <button type="submit" className="btn wide" disabled={!eggName}>
+            Continue
+          </button>
+          <button type="button" className="btn secondary wide" onClick={onClose}>
+            Not yet
+          </button>
+        </div>
+        <div className="egg-step" inert={!confirming}>
+          <div>
+            <PixelArt rows={NEST_EGG_ROWS} />
+            <h2 id="egg-confirm-title">Move {petName} to the Meadow?</h2>
+            <p>
+              {petName} moves for everyone in your household, and {eggName}'s egg starts hatching right away. {petName} stays in
+              the Meadow for good.
+            </p>
+          </div>
+          <button ref={notYetRef} type="button" className="btn secondary wide" onClick={() => deliberate() && onClose()}>
+            Not yet
+          </button>
+          <button type="button" className="btn wide" disabled={busy} onClick={accept}>
+            Yes, move {petName}
+          </button>
+        </div>
       </form>
     </Sheet>
   );
