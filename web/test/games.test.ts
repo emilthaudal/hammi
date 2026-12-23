@@ -35,9 +35,40 @@ test.each(bodies)("Wheel Run is fair for %s, and stays a game", (_, body) => {
   for (const fps of [30, 60, 90, 120])
     for (const cleared of [0, 19]) {
       const window = jumpWindow(body, fps, cleared);
-      expect(window).toBeGreaterThanOrEqual(100);
-      expect(window).toBeLessThanOrEqual(400);
+      expect(window).toBeGreaterThanOrEqual(300);
+      expect(window).toBeLessThanOrEqual(600);
     }
+});
+
+/** Plays a whole game, pressing up to `sloppy` ms too early or too late each time. Returns the pebbles cleared. */
+function play(body: Body, fps: number, sloppy: number, roll: () => number): number {
+  random.mockImplementation(roll);
+  const game = new WheelRun() as any;
+  const middle = 3 + body.face.cx + 0.5;
+  let pressAt = Infinity;
+  let aimedAt: unknown = null;
+  for (let i = 0; game.endAt === null; i++) {
+    const t = 1000 + (i * 1000) / fps;
+    const next = game.pebbles.find((p: { cleared: boolean }) => !p.cleared);
+    if (next && next !== aimedAt) {
+      // Be at the top of the hop when the pebble's middle passes.
+      aimedAt = next;
+      pressAt = t + ((next.x + 2.5 - middle) / game.speed()) * 1000 - 485 + (roll() * 2 - 1) * sloppy;
+    }
+    if (t >= pressAt) {
+      game.press(1, true);
+      pressAt = Infinity;
+    }
+    game.render(new Frame(), t, ctx(body));
+  }
+  random.mockReset().mockReturnValue(0);
+  return game.cleared;
+}
+
+test.each(bodies)("someone a little sloppy clears every pebble in Wheel Run with %s", (_, body) => {
+  let seed = 7;
+  const roll = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (const fps of [30, 60, 120]) for (let n = 0; n < 5; n++) expect(play(body, fps, 120, roll)).toBe(20);
 });
 
 test.each(bodies)("%s can reach the seeds at both edges in Seed Catch", (_, body) => {

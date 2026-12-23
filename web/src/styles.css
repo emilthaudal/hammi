@@ -414,17 +414,28 @@ h2 {
 .icon.wished:not(.selected) {
   background: #ffe9ec;
   color: var(--accent);
+}
+
+/* The ring only fades: that costs far less than animating a shadow. */
+.icon.wished:not(.selected)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: 0 0 0 3px rgba(232, 112, 127, 0.25);
+  opacity: 0;
+  pointer-events: none;
   animation: wish-glow 2.4s ease-in-out infinite;
 }
 
 @keyframes wish-glow {
   50% {
-    box-shadow: 0 0 0 3px rgba(232, 112, 127, 0.25);
+    opacity: 1;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .icon.wished:not(.selected) {
+  .icon.wished:not(.selected)::after {
     animation: none;
   }
 }

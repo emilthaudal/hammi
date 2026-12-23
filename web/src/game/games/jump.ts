@@ -5,8 +5,9 @@ import * as S from "../sprites";
 import { drawEndScreen, END_SCREEN_MS, MAX_SCORE, type GameContext, type MiniGame } from "./common";
 
 const PEBBLES = 20;
-const GRAVITY = 90; // px/s²
-const JUMP = 36; // px/s upwards
+const GRAVITY = 70; // px/s²
+const JUMP = 34; // px/s upwards
+const EARLY_MS = 200; // a press this long before landing still counts
 const HIT_HALF = 2.5; // px to each side of the middle that a pebble can hit
 const HIT_PAUSE_MS = 900;
 const FLOOR = GROUND - 2; // the wheel's rungs take the bottom two rows
@@ -20,6 +21,7 @@ export class WheelRun implements MiniGame {
   private last = 0;
   private y = 0; // height above the floor
   private vy = 0;
+  private pressedAt = -Infinity;
   private pebbles: Pebble[] = [];
   private spawned = 0;
   private nextPebble = 0;
@@ -37,11 +39,13 @@ export class WheelRun implements MiniGame {
   }
 
   private jump() {
-    if (this.hitAt === null && this.endAt === null && this.y === 0) this.vy = JUMP;
+    if (this.hitAt !== null || this.endAt !== null) return;
+    if (this.y === 0) this.vy = JUMP;
+    else this.pressedAt = this.last;
   }
 
   private speed(): number {
-    return 20 + this.cleared * 0.8;
+    return 24 + this.cleared * 0.6;
   }
 
   render(f: Frame, t: number, ctx: GameContext): number | null {
@@ -67,13 +71,17 @@ export class WheelRun implements MiniGame {
       if (this.y > 0 || this.vy > 0) {
         this.vy -= GRAVITY * dt;
         this.y = Math.max(0, this.y + this.vy * dt);
-        if (this.y === 0) this.vy = 0;
+        if (this.y === 0) {
+          this.vy = t - this.pressedAt <= EARLY_MS ? JUMP : 0;
+          this.pressedAt = -Infinity;
+        }
       }
       for (const p of this.pebbles) p.x -= this.speed() * dt;
       if (t >= this.nextPebble && this.spawned < PEBBLES) {
         this.pebbles.push({ x: W, cleared: false });
         this.spawned++;
-        this.nextPebble = t + 1300 + Math.random() * 900 - Math.min(400, this.cleared * 20);
+        // Always longer than a hop, so there is time to land in between.
+        this.nextPebble = t + 1300 + Math.random() * 900;
       }
       // Forgiving hitbox: a bit under Hammi's face, the same for every body, whatever it wears.
       const middle = hx + ctx.body.face.cx + 0.5;
