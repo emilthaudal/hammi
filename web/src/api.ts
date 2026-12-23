@@ -27,18 +27,27 @@ export function codeError(e: unknown): string {
   return refusal(e) ?? "Couldn't reach Hammi. Try again.";
 }
 
-type RequestOptions = { method?: string; body?: unknown; token?: string | null };
+declare global {
+  interface Window {
+    /** The state that public/early.js already asked for. */
+    early?: { token: string; state: Promise<Response> };
+  }
+}
 
-async function request<T>(path: string, { method = "GET", body, token }: RequestOptions = {}): Promise<T> {
+type RequestOptions = { method?: string; body?: unknown; token?: string | null; sent?: Promise<Response> };
+
+async function request<T>(path: string, { method = "GET", body, token, sent }: RequestOptions = {}): Promise<T> {
   const headers: Record<string, string> = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (token) headers.Authorization = `Bearer ${token}`;
 
-  const res = await fetch(path, {
-    method,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  const send = () =>
+    fetch(path, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  const res = await (sent?.catch(send) ?? send());
   if (res.status === 401) throw new UnauthorizedError();
   if (!res.ok) {
     const text = await res.text().catch(() => "");
@@ -56,7 +65,11 @@ export const api = {
   login: (passcode: string, name: string) =>
     request<{ token: string; name: string }>("/api/login", { method: "POST", body: { passcode, name } }),
 
-  state: (token: string) => request<PetView>("/api/state", { token }),
+  state: (token: string) => {
+    const early = window.early;
+    window.early = undefined;
+    return request<PetView>("/api/state", { token, sent: early?.token === token ? early.state : undefined });
+  },
 
   /** `pet` is the pet it is meant for. Throws ApiError with status 409 when that one has moved to the Meadow. */
   action: (token: string, pet: number, type: ActionType, extra?: { won: number; game: GameId } | { food: FoodId }) =>
