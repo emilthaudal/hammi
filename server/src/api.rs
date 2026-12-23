@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::{
     extract::{FromRequestParts, Path, State},
@@ -8,18 +8,22 @@ use axum::{
     Json, Router,
 };
 use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
+use tokio::time::timeout;
 
 use crate::codes::Address;
-use crate::db::{self, Decoration, Event, Household, Member, PushSub, Treasure, World};
+use crate::db::{self, Decoration, Event, Household, Member, PushSub, Start, Treasure, World};
 use crate::game::{Action, ActionKind, Food, Form, Fur, Game, Mood, Pet, SecretForm, Stage};
-use crate::{gifts, Shared};
+use crate::{gifts, push, Shared};
 
 pub fn router(state: Shared) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/code", post(check_code))
         .route("/api/login", post(login))
+        .route("/api/start", post(start))
+        .route("/api/start/check", post(check_start))
         .route("/api/household", get(get_household).post(rename_household))
         .route("/api/state", get(get_state))
         .route("/api/action", post(action))
@@ -82,7 +86,10 @@ impl FromRequestParts<Shared> for Member {
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or_else(unauthorized)?;
         let member = db::member_by_token(&state.pool, token).await?.ok_or_else(unauthorized)?;
-        state.guesses.logged_in(Address::of(&parts.headers));
+        // Anyone with a start link can log in to a household they started, so only the others say something about an address.
+        if !member.started {
+            state.guesses.logged_in(Address::of(&parts.headers));
+        }
         Ok(member)
     }
 }
@@ -194,19 +201,25 @@ fn invisible(c: char) -> bool {
             | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}')
 }
 
-pub fn clean_name(raw: &str, max: usize) -> ApiResult<String> {
-    let name = clean_text("name", raw)?;
+/// `what` is what to call it in an error, "name" or longer.
+pub fn clean_name(what: &str, raw: &str, max: usize) -> ApiResult<String> {
+    let name = clean_text(what, raw)?;
     if name.chars().all(invisible) || name.chars().count() > max {
-        return Err(bad_request(&format!("Pick a name of 1 to {max} characters.")));
+        return Err(bad_request(&format!("Pick a {what} of 1 to {max} characters.")));
     }
     Ok(name.to_string())
 }
 
 pub const HOUSEHOLD_NAME_MAX: usize = 32;
+const MEMBER_NAME_MAX: usize = 24;
 
 /// The household with this code, unless there have been too many wrong ones.
 async fn enter(s: &Shared, headers: &HeaderMap, code: &str) -> ApiResult<Household> {
-    let code = clean_text("code", code)?;
+    guarded(s, headers, db::household_by_code(&s.pool, clean_text("code", code)?)).await
+}
+
+/// What `look` finds with a code or key, unless there have been too many wrong ones.
+async fn guarded<T>(s: &Shared, headers: &HeaderMap, look: impl Future<Output = anyhow::Result<Option<T>>>) -> ApiResult<T> {
     let from = Address::of(headers);
     let too_many = || {
         let text = "That's a lot of tries! Take a little break and try again in ten minutes.";
@@ -215,7 +228,7 @@ async fn enter(s: &Shared, headers: &HeaderMap, code: &str) -> ApiResult<Househo
     if !s.guesses.allow(from, Instant::now()) {
         return Err(too_many());
     }
-    let found = db::household_by_code(&s.pool, code).await?;
+    let found = look.await?;
     // Asked again, because other tries may have been answered meanwhile.
     let allowed = if found.is_some() { s.guesses.allow(from, Instant::now()) } else { s.guesses.wrong(from, Instant::now()) };
     if !allowed {
@@ -231,15 +244,15 @@ struct CodeReq {
 
 #[derive(Serialize)]
 struct CodeRes {
-    #[serde(flatten)]
-    household: Household,
+    name: String,
+    code: String,
     members: Vec<String>,
 }
 
 async fn check_code(State(s): State<Shared>, headers: HeaderMap, Json(req): Json<CodeReq>) -> ApiResult<Json<CodeRes>> {
     let household = enter(&s, &headers, &req.code).await?;
     let members = db::members(&s.pool, household.id).await?.into_iter().map(|(_, name)| name).collect();
-    Ok(Json(CodeRes { household, members }))
+    Ok(Json(CodeRes { name: household.name, code: household.code, members }))
 }
 
 async fn get_household(State(s): State<Shared>, who: Member) -> ApiResult<Json<Household>> {
@@ -247,7 +260,7 @@ async fn get_household(State(s): State<Shared>, who: Member) -> ApiResult<Json<H
 }
 
 async fn rename_household(State(s): State<Shared>, who: Member, Json(req): Json<RenameReq>) -> ApiResult<Json<Household>> {
-    let name = clean_name(&req.name, HOUSEHOLD_NAME_MAX)?;
+    let name = clean_name("name", &req.name, HOUSEHOLD_NAME_MAX)?;
     Ok(Json(db::rename_household(&s.pool, who.household_id, &name).await?))
 }
 
@@ -265,15 +278,78 @@ struct LoginRes {
 
 async fn login(State(s): State<Shared>, headers: HeaderMap, Json(req): Json<LoginReq>) -> ApiResult<Json<LoginRes>> {
     let household = enter(&s, &headers, &req.passcode).await?;
-    let name = clean_name(&req.name, 24)?;
+    let name = clean_name("name", &req.name, MEMBER_NAME_MAX)?;
     let token = hex::encode(rand::random::<[u8; 32]>());
-    let mut w = World::open(&s.pool, &s.clock, household.id).await?;
-    let name = w.create_session(&token, &name).await?;
+    let w = World::open(&s.pool, &s.clock, household.id).await?;
+    sign_in(w, token, &name).await
+}
+
+async fn sign_in(mut w: World, token: String, name: &str) -> ApiResult<Json<LoginRes>> {
+    let Some(name) = w.create_session(&token, name).await? else {
+        let text = format!("This household is full: {} people live here already.", db::MEMBERS);
+        return Err(bad_request(&text));
+    };
     if w.pet.find_egg(w.now) {
         w.add_event(w.now, &name, &format!("{name} found a little egg 🥚")).await?;
     }
     w.commit().await?;
     Ok(Json(LoginRes { token, name }))
+}
+
+#[derive(Deserialize)]
+struct StartReq {
+    key: String,
+    /// 32 random bytes in hex, picked by the app, to log in with. Asking again with the same token starts nothing new.
+    token: String,
+    household: String,
+    name: String,
+    egg: String,
+    tz: Option<String>,
+}
+
+fn too_many_starts() -> ApiError {
+    let text = "So many new hamsters today! The nest is empty for now. Try again tomorrow.";
+    ApiError(StatusCode::TOO_MANY_REQUESTS, text.into())
+}
+
+#[derive(Deserialize)]
+struct CheckStartReq {
+    key: String,
+}
+
+/// Whether a start link works, before anyone fills in names. A wrong key counts as in `start`.
+async fn check_start(State(s): State<Shared>, headers: HeaderMap, Json(req): Json<CheckStartReq>) -> ApiResult<StatusCode> {
+    let key = clean_text("link", &req.key)?;
+    guarded(&s, &headers, db::household_by_start_key(&s.pool, key)).await?;
+    if db::may_start(&s.pool, key).await? { Ok(StatusCode::NO_CONTENT) } else { Err(too_many_starts()) }
+}
+
+/// How long a start may wait for the ones before it.
+const START_PATIENCE: Duration = Duration::from_secs(2);
+
+/// Start a new household with the key from someone's link, and log in to it.
+async fn start(State(s): State<Shared>, headers: HeaderMap, Json(req): Json<StartReq>) -> ApiResult<Json<LoginRes>> {
+    let key = clean_text("link", &req.key)?;
+    if hex::decode(&req.token).map_or(0, |t| t.len()) != 32 {
+        return Err(bad_request("That didn't work. Open the link again."));
+    }
+    let household = clean_name("name for your household", &req.household, HOUSEHOLD_NAME_MAX)?;
+    let name = clean_name("name for yourself", &req.name, MEMBER_NAME_MAX)?;
+    let egg = clean_name("name for your hamster", &req.egg, PET_NAME_MAX)?;
+    let tz = req.tz.and_then(|tz| tz.parse().ok()).unwrap_or(Tz::Europe__Copenhagen);
+    guarded(&s, &headers, db::household_by_start_key(&s.pool, key)).await?;
+    // Wait for our turn here, not in the database: everyone waiting there would hold on to a connection.
+    let Ok(turn) = timeout(START_PATIENCE, s.starting.lock()).await else {
+        let text = "The nest is very busy right now. Try again in a moment.";
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, text.into()));
+    };
+    let res = match db::start_household(&s.pool, &s.clock, key, &req.token, &household, tz, egg).await? {
+        Start::New(w) => sign_in(*w, req.token, &name).await,
+        Start::Before(name) => Ok(Json(LoginRes { token: req.token, name })),
+        Start::TooMany => Err(too_many_starts()),
+    };
+    drop(turn);
+    res
 }
 
 async fn get_state(State(s): State<Shared>, who: Member) -> ApiResult<Json<PetView>> {
@@ -417,7 +493,7 @@ struct EggReq {
 
 /// Accept the new egg: the pet moves to the Meadow and the egg takes its place.
 async fn accept_egg(State(s): State<Shared>, who: Member, Json(req): Json<EggReq>) -> ApiResult<Json<PetView>> {
-    let name = clean_name(&req.name, PET_NAME_MAX)?;
+    let name = clean_name("name", &req.name, PET_NAME_MAX)?;
     let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
     check_pet(&w, Some(req.pet))?;
     if !w.pet.offers_egg(w.now) {
@@ -546,7 +622,7 @@ struct RenamePetReq {
 const PET_NAME_MAX: usize = 16;
 
 async fn rename(State(s): State<Shared>, who: Member, Json(req): Json<RenamePetReq>) -> ApiResult<Json<PetView>> {
-    let name = clean_name(&req.name, PET_NAME_MAX)?;
+    let name = clean_name("name", &req.name, PET_NAME_MAX)?;
     let mut w = World::open(&s.pool, &s.clock, who.household_id).await?;
     check_pet(&w, req.pet)?;
     let old = std::mem::replace(&mut w.pet.name, name.clone());
@@ -580,8 +656,11 @@ struct SubscribeKeys {
 }
 
 async fn subscribe(State(s): State<Shared>, who: Member, Json(req): Json<SubscribeReq>) -> ApiResult<StatusCode> {
-    if !req.endpoint.starts_with("https://") {
-        return Err(bad_request("endpoint must be https"));
+    if req.endpoint.len() > 2048 || req.keys.p256dh.len() > 128 || req.keys.auth.len() > 64 {
+        return Err(bad_request("That subscription is too long."));
+    }
+    if !push::known_service(&req.endpoint, &s.push_hosts) {
+        return Err(bad_request("Hammi can't send notifications to this browser."));
     }
     let sub = PushSub { endpoint: req.endpoint, p256dh: req.keys.p256dh, auth: req.keys.auth };
     db::upsert_push_sub(&s.pool, &who, &sub).await?;

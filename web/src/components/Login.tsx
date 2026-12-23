@@ -1,39 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { api, codeError } from "../api";
-import { Scene } from "../game/scene";
 import type { Session } from "../storage";
-import type { Household, PetView } from "../types";
-import { Lcd } from "./Lcd";
-
-const DEMO: PetView = {
-  id: 0,
-  name: "Hammi",
-  stage: "baby",
-  form: null,
-  secretForm: null,
-  fur: null,
-  patch: null,
-  habit: null,
-  hatchesAt: null,
-  ageDays: 0,
-  fullness: 100,
-  fun: 100,
-  energy: 100,
-  poops: 0,
-  asleep: false,
-  groggy: false,
-  lightsOff: false,
-  mood: "happy",
-  serverTime: new Date().toISOString(),
-  events: [],
-  wish: null,
-  celebration: null,
-  giftAvailable: false,
-  favouriteFood: null,
-  eggOffered: false,
-  visitor: null,
-  presentFrom: null,
-};
+import type { Invited } from "../types";
+import { Welcome } from "./Welcome";
 
 type Props = {
   /** The code from an invite link. */
@@ -44,13 +13,8 @@ type Props = {
 };
 
 export function Login({ invite, onLogin, onCancel }: Props) {
-  const scene = useMemo(() => {
-    const s = new Scene();
-    s.setPet(DEMO);
-    return s;
-  }, []);
   const [code, setCode] = useState(invite ?? "");
-  const [home, setHome] = useState<(Household & { members: string[] }) | null>(null);
+  const [home, setHome] = useState<Invited | null>(null);
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -123,12 +87,7 @@ export function Login({ invite, onLogin, onCancel }: Props) {
   };
 
   return (
-    <main className="login">
-      <div className="login-screen">
-        <Lcd scene={scene} />
-      </div>
-      <h1>Hammi</h1>
-      <p className="muted">A little hamster to look after together.</p>
+    <Welcome stage="baby" text="A little hamster to look after together.">
       {!home ? (
         <form className="card" onSubmit={submitCode}>
           <div className="field">
@@ -213,6 +172,6 @@ export function Login({ invite, onLogin, onCancel }: Props) {
           )}
         </section>
       )}
-    </main>
+    </Welcome>
   );
 }

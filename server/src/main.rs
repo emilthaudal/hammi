@@ -47,6 +47,9 @@ pub struct AppState {
     pub clock: Clock,
     pub pusher: Option<Pusher>,
     pub guesses: Guesses,
+    /// Held by whoever is starting a household.
+    pub starting: tokio::sync::Mutex<()>,
+    pub push_hosts: String,
 }
 
 pub type Shared = Arc<AppState>;
@@ -96,7 +99,14 @@ async fn serve() -> Result<()> {
         }
     };
 
-    let state: Shared = Arc::new(AppState { pool, clock, pusher, guesses: Guesses::new(Instant::now()) });
+    let state: Shared = Arc::new(AppState {
+        pool,
+        clock,
+        pusher,
+        guesses: Guesses::new(Instant::now()),
+        starting: Default::default(),
+        push_hosts: env_or("PUSH_HOSTS", push::HOSTS),
+    });
     tokio::spawn(ticker(state.clone()));
 
     let static_dir = env_or("STATIC_DIR", "../web/dist");

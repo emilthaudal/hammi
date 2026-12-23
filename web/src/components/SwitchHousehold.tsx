@@ -1,14 +1,16 @@
 import { useEffect, useState } from "react";
-import { api, codeError, UnauthorizedError } from "../api";
+import { api, codeError, startError, UnauthorizedError } from "../api";
+import type { Link } from "../App";
 import type { Session } from "../storage";
-import type { Household } from "../types";
+import type { Household, Invited } from "../types";
 import { Sheet } from "./Sheet";
 
-type Props = { session: Session; invite: string; onStay: () => void; onSwitch: () => void; onLogout: () => void };
+type Props = { session: Session; link: Link; onStay: () => void; onSwitch: () => void; onLogout: () => void };
 
-/** Asks before an invite link moves someone who is logged in to another household. */
-export function SwitchHousehold({ session, invite, onStay, onSwitch, onLogout }: Props) {
-  const [homes, setHomes] = useState<{ current: Household; invited: Household } | null>(null);
+/** Asks before a link moves someone who is logged in to another household, or with a start link to one of their own. */
+export function SwitchHousehold({ session, link, onStay, onSwitch, onLogout }: Props) {
+  const { kind, secret } = link;
+  const [homes, setHomes] = useState<{ current: Household; invited: Invited | null } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -19,33 +21,36 @@ export function SwitchHousehold({ session, invite, onStay, onSwitch, onLogout }:
           if (e instanceof UnauthorizedError) onLogout();
           throw e;
         });
-        const invited = await api.code(invite);
+        const invited = kind === "join" ? await api.code(secret) : null;
+        if (kind === "start") await api.checkStart(secret);
         if (gone) return;
-        if (current.code === invited.code) onStay();
+        if (current.code === invited?.code) onStay();
         else setHomes({ current, invited });
       } catch (e) {
-        if (!gone) setError(codeError(e));
+        if (!gone) setError(kind === "join" ? codeError(e) : startError(e));
       }
     })();
     return () => {
       gone = true;
     };
-  }, [session.token, invite, onStay, onLogout]);
+  }, [session.token, kind, secret, onStay, onLogout]);
 
   if (!homes && !error) return null;
   return (
     <Sheet labelledBy="switch-title" className="dialog" onClose={onStay}>
-        <h2 id="switch-title">{homes ? `Move to ${homes.invited.name}?` : "This invite didn't open"}</h2>
+        <h2 id="switch-title">
+          {!homes ? "This link didn't open" : homes.invited ? `Move to ${homes.invited.name}?` : "Start a household of your own?"}
+        </h2>
         {homes ? (
           <>
             <p>
               You're looking after a hamster at {homes.current.name} now. This device can be in one household at a time.
             </p>
             <p>
-              Nothing is lost if you move. To come back, use the code <span className="code">{homes.current.code}</span>
+              Nothing is lost if you {homes.invited ? "move" : "start your own"}. To come back, use the code <span className="code">{homes.current.code}</span>
             </p>
             <button type="button" className="btn wide" onClick={onSwitch}>
-              Move
+              {homes.invited ? "Move" : "Start my own"}
             </button>
             <button type="button" className="btn secondary wide" onClick={onStay}>
               Stay

@@ -602,7 +602,7 @@ async fn households_cannot_see_or_change_each_other() {
     add_household(&pg, "b", &adult(Utc::now())).await;
     // The same name in both.
     let (a, b) = (server.login("a", "Emil").await, server.login("b", "Emil").await);
-    let sub = |auth: &str| json!({ "endpoint": "https://push.example/a", "keys": { "p256dh": "p", "auth": auth } });
+    let sub = |auth: &str| json!({ "endpoint": "https://fcm.googleapis.com/a", "keys": { "p256dh": "p", "auth": auth } });
     let sub_owner = async || -> (String, String) {
         sqlx::query_as("SELECT code, auth FROM push_subs JOIN households h ON h.id = household_id").fetch_one(&pg).await.unwrap()
     };
@@ -619,14 +619,18 @@ async fn households_cannot_see_or_change_each_other() {
 
     server.login("a", "Ada").await;
     server.post(&a, "household", json!({ "name": "Ada's house" })).await;
-    assert_eq!(server.get(&a, "household").await, json!({ "name": "Ada's house", "code": "a" }));
-    assert_eq!(server.get(&b, "household").await, json!({ "name": "Home", "code": "b" }));
+    let home = async |token: &str| server.get(token, "household").await;
+    let start_key = async |code: &str| -> String {
+        sqlx::query_scalar("SELECT start_key FROM households WHERE code = $1").bind(code).fetch_one(&pg).await.unwrap()
+    };
+    assert_eq!(home(&a).await, json!({ "name": "Ada's house", "code": "a", "startKey": start_key("a").await }));
+    assert_eq!(home(&b).await, json!({ "name": "Home", "code": "b", "startKey": start_key("b").await }));
     let members = async |code: &str| server.post("", "code", json!({ "code": code })).await.1["members"].clone();
     assert_eq!((members("a").await, members("b").await), (json!(["Emil", "Ada"]), json!(["Emil"])));
     assert_eq!(server.post("nonsense", "household", json!({ "name": "Mine" })).await.0, 401);
     let (status, body) = server.post("", "code", json!({ "code": "c" })).await;
     assert_eq!((status, body), (StatusCode::UNAUTHORIZED, Value::Null), "nothing about any household without a code");
-    server.post(&b, "push/unsubscribe", json!({ "endpoint": "https://push.example/a" })).await;
+    server.post(&b, "push/unsubscribe", json!({ "endpoint": "https://fcm.googleapis.com/a" })).await;
     assert_eq!(sub_owner().await, ("a".into(), "a".into()), "b can't remove a's subscription");
 
     let before = (server.get(&a, "state").await["events"].clone(), server.get(&a, "treasures").await);
@@ -1020,6 +1024,7 @@ async fn a_database_from_before_visitors_loads_unchanged() {
     let household = add_household(&pg, "a", &old).await;
     sqlx::raw_sql(
         "INSERT INTO members (household_id, name) SELECT id, 'Emil' FROM households;
+         INSERT INTO sessions SELECT sha256('token-from-before'), id FROM members;
          INSERT INTO gifts SELECT id, '2026-05-02', 'acorn' FROM members;
          INSERT INTO treasures SELECT household_id, unnest(ARRAY['acorn', 'crown']), 3, id, '2026-05-02T10:00:00Z' FROM members;",
     )
@@ -1028,19 +1033,19 @@ async fn a_database_from_before_visitors_loads_unchanged() {
     .unwrap();
     let tables = async || -> Value {
         let sql = "SELECT jsonb_build_array((SELECT jsonb_agg(g) FROM gifts g), (SELECT jsonb_agg(t ORDER BY item) FROM treasures t),
-                   (SELECT jsonb_agg(m) FROM members m), (SELECT jsonb_agg(h) FROM households h))";
+                   (SELECT jsonb_agg(m) FROM members m), (SELECT jsonb_agg(to_jsonb(h) - 'start_key' - 'started_with') FROM households h))";
         sqlx::query_scalar(sql).fetch_one(&pg).await.unwrap()
     };
     let before = tables().await;
 
     let server = Server::start(&url, &[]).await;
-    let token = server.login("a", "Emil").await;
-    let state = server.get(&token, "state").await;
+    let token = "token-from-before";
+    let state = server.get(token, "state").await;
     for nothing in ["visitor", "presentFrom", "patch", "habit"] {
         assert_eq!(state[nothing], Value::Null, "{nothing}");
     }
-    assert_eq!(server.post(&token, "present", json!({})).await.0, 409);
-    assert_eq!(server.get(&token, "meadow").await, json!({ "pets": [], "decorations": [] }));
+    assert_eq!(server.post(token, "present", json!({})).await.0, 409);
+    assert_eq!(server.get(token, "meadow").await, json!({ "pets": [], "decorations": [] }));
     let (_, saved, _) = active_pet(&pg, household).await;
     for same in ["name", "created_at", "hatched_at", "form", "care", "favourite_food", "favourite_known", "birthdays"] {
         for (key, value) in old[same].as_object().into_iter().flatten() {
@@ -1055,7 +1060,7 @@ async fn a_database_from_before_visitors_loads_unchanged() {
     // An empty Meadow stays quiet over a long time too.
     let long_ago = json!({ "last_tick": Utc::now() - chrono::Duration::days(40) });
     sqlx::query("UPDATE pets SET pet = pet || $1").bind(long_ago).execute(&pg).await.unwrap();
-    assert_eq!(server.get(&token, "state").await["presentFrom"], Value::Null);
+    assert_eq!(server.get(token, "state").await["presentFrom"], Value::Null);
 }
 
 /// Change some fields of the pet at home.
@@ -1325,8 +1330,10 @@ async fn admin_commands_make_and_list_households() {
     let codes = [renew(rows[1][0]).await, renew(rows[0][0]).await];
     assert_eq!((check(code).await, check("secret-code").await), (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED));
     assert_eq!(server.post("", "code", json!({ "code": codes[0] })).await.1["members"], json!(["Mormor", "Morfar"]));
-    assert_eq!(server.get(&token, "household").await, json!({ "name": "Farmors hus", "code": codes[0] }));
-    assert_eq!(server.get(&first, "household").await, json!({ "name": "Home", "code": codes[1] }));
+    for (token, name, code) in [(&token, "Farmors hus", &codes[0]), (&first, "Home", &codes[1])] {
+        let home = server.get(token, "household").await;
+        assert_eq!((&home["name"], &home["code"]), (&json!(name), &json!(code)));
+    }
     assert!(admin(&url, &["new-code", "999"]).await.unwrap_err().contains("no household 999"));
     for bad in [&["new-code"][..], &["new-code", "Home"]] {
         admin(&url, bad).await.unwrap_err();
@@ -1442,4 +1449,382 @@ async fn wrong_codes_do_not_stop_others_at_a_shared_address() {
         right.spawn(guess("secret-code", "198.51.100.1"));
     }
     assert_eq!(right.join_all().await, [200; 30]);
+}
+
+/// What the app sends to start a household, with a new token.
+fn start_request(key: &str) -> Value {
+    let token = hex::encode(rand::random::<[u8; 32]>());
+    json!({ "key": key, "token": token, "household": "Skovvejen", "name": "Maja", "egg": "Pip", "tz": "America/New_York" })
+}
+
+async fn households(pg: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM households").fetch_one(pg).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_start_link_makes_a_household_of_its_own() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let mine = add_household(&pg, "ABCD-2345", &adult(Utc::now() + chrono::Duration::minutes(4))).await;
+    let emil = server.login("ABCD-2345", "Emil").await;
+    let key = server.get(&emil, "household").await["startKey"].as_str().unwrap().to_string();
+    let everything = async || -> Value {
+        let sql = "SELECT jsonb_build_array((SELECT to_jsonb(h) FROM households h WHERE id = $1),
+                       (SELECT jsonb_agg(m) FROM members m WHERE household_id = $1), (SELECT jsonb_agg(p) FROM pets p WHERE household_id = $1),
+                       (SELECT jsonb_agg(e) FROM events e WHERE household_id = $1))";
+        sqlx::query_scalar(sql).bind(mine).fetch_one(&pg).await.unwrap()
+    };
+    let before = everything().await;
+
+    let request = start_request(&key);
+    let token = request["token"].as_str().unwrap();
+    let (status, body) = server.post("", "start", request.clone()).await;
+    assert_eq!((status, body), (StatusCode::OK, json!({ "token": token, "name": "Maja" })), "and nothing about whose link it was");
+
+    let state = server.get(token, "state").await;
+    assert_eq!((&state["name"], &state["stage"]), (&json!("Pip"), &json!("egg")));
+    assert_ne!(state["hatchesAt"], Value::Null, "the egg is found and starts hatching");
+    assert_eq!(state["events"].as_array().unwrap().len(), 1);
+    assert_eq!(state["events"][0]["text"], "Maja found a little egg 🥚");
+    let home = server.get(token, "household").await;
+    let (code, new_key) = (home["code"].as_str().unwrap(), home["startKey"].as_str().unwrap());
+    assert_eq!((&home["name"], code.len(), new_key.len()), (&json!("Skovvejen"), 9, 32));
+    assert_ne!(new_key, key);
+    let invited = server.post("", "code", json!({ "code": code })).await.1;
+    assert_eq!(invited, json!({ "name": "Skovvejen", "code": code, "members": ["Maja"] }), "no key for someone who only has the code");
+    let tz: String = sqlx::query_scalar("SELECT tz FROM households WHERE code = $1").bind(code).fetch_one(&pg).await.unwrap();
+    assert_eq!(tz, "America/New_York");
+
+    // The key opens nothing, and the household it came from hasn't changed.
+    assert_eq!(server.post("", "code", json!({ "code": key })).await.0, 401);
+    assert_eq!(server.post("", "login", json!({ "passcode": key, "name": "Emil" })).await.0, 401);
+    assert_eq!(server.post(&key, "household", json!({ "name": "Mine" })).await.0, 401);
+    server.post(token, "rename", json!({ "name": "Bo" })).await;
+    assert_eq!(everything().await, before);
+
+    // The new household can pass it on.
+    assert_eq!(server.post("", "start", start_request(new_key)).await.0, 200);
+
+    // A new code comes with a new key. The household that started with the old one stays.
+    admin(&url, &["new-code", &mine.to_string()]).await.unwrap();
+    assert_eq!(server.post("", "start", start_request(&key)).await.0, 401);
+    let renewed = server.get(&emil, "household").await["startKey"].as_str().unwrap().to_string();
+    assert_eq!(server.post("", "start", start_request(&renewed)).await.0, 200);
+    assert_eq!(server.get(token, "state").await["name"], "Bo");
+
+    let log = server.log();
+    for secret in [&key, new_key, &renewed, code, "ABCD-2345", token, "Maja", "Skovvejen", "Pip"] {
+        assert!(!log.contains(secret), "{secret} is in the log:\n{log}");
+    }
+}
+
+#[tokio::test]
+async fn starting_twice_or_failing_halfway_leaves_one_household() {
+    let (url, pg) = database().await;
+    let (server, other) = (Server::start(&url, &[]).await, Server::start(&url, &[]).await);
+    let key: String = sqlx::query_scalar("SELECT start_key FROM households").fetch_one(&pg).await.unwrap();
+    let request = start_request(&key);
+    let rows = async || -> Vec<i64> {
+        let sql = "SELECT ARRAY[(SELECT count(*) FROM households), (SELECT count(*) FROM pets), (SELECT count(*) FROM members),
+                       (SELECT count(*) FROM sessions), (SELECT count(*) FROM events)]";
+        sqlx::query_scalar(sql).fetch_one(&pg).await.unwrap()
+    };
+    let before = rows().await;
+
+    // The diary line is the last thing written.
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''no''; END';
+         CREATE TRIGGER fail BEFORE INSERT ON events FOR EACH ROW EXECUTE FUNCTION fail()",
+    )
+    .execute(&pg)
+    .await
+    .unwrap();
+    assert_eq!(server.post("", "start", request.clone()).await.0, 500);
+    assert_eq!(rows().await, before);
+    sqlx::raw_sql("DROP TRIGGER fail ON events").execute(&pg).await.unwrap();
+
+    let mut taps = tokio::task::JoinSet::new();
+    for i in 0..12 {
+        let base = if i % 2 == 0 { &server.base } else { &other.base };
+        let req = reqwest::Client::new().post(format!("{base}/api/start")).json(&request);
+        taps.spawn(async move { req.send().await.unwrap().json::<Value>().await.unwrap() });
+    }
+    let answer = json!({ "token": request["token"], "name": "Maja" });
+    assert_eq!(taps.join_all().await, vec![answer.clone(); 12]);
+    assert_eq!(server.post("", "start", request).await, (StatusCode::OK, answer), "a retry later on");
+    assert_eq!(rows().await, before.iter().map(|n| n + 1).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn starting_households_has_daily_limits() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let keys: Vec<String> = {
+        for code in ["b", "c", "d"] {
+            add_household(&pg, code, &adult(Utc::now())).await;
+        }
+        sqlx::query_scalar("SELECT start_key FROM households ORDER BY id").fetch_all(&pg).await.unwrap()
+    };
+    let start = async |server: &Server, key: &str| server.post("", "start", start_request(key)).await.0;
+
+    // All at once, ten of them get through.
+    let mut all = tokio::task::JoinSet::new();
+    for _ in 0..15 {
+        let req = reqwest::Client::new().post(format!("{}/api/start", server.base)).json(&start_request(&keys[0]));
+        all.spawn(async move { req.send().await.unwrap() });
+    }
+    let (mut started, mut refused) = (0, 0);
+    for res in all.join_all().await {
+        match res.status().as_u16() {
+            200 => started += 1,
+            429 => {
+                refused += 1;
+                assert!(res.text().await.unwrap().contains("Try again tomorrow"));
+            }
+            other => panic!("{other}"),
+        }
+    }
+    assert_eq!((started, refused, households(&pg).await), (10, 5, 14));
+
+    let check = async |server: &Server, key: &str| server.post("", "start/check", json!({ "key": key })).await;
+    assert_eq!(check(&server, &keys[0]).await.0, 429);
+    assert_eq!(check(&server, &keys[1]).await, (StatusCode::NO_CONTENT, Value::Null), "and nothing about whose link it is");
+
+    // Another key still works, until there are 30 in total. A restart changes nothing.
+    server.stop().await;
+    let server = Server::start(&url, &[]).await;
+    assert_eq!(start(&server, &keys[0]).await, 429);
+    for key in &keys[1..3] {
+        for _ in 0..10 {
+            assert_eq!(start(&server, key).await, 200);
+        }
+    }
+    assert_eq!(start(&server, &keys[3]).await, 429);
+    assert_eq!(check(&server, &keys[3]).await.0, 429);
+    assert_eq!(households(&pg).await, 34);
+    // Emil can still make one himself, and everyone still gets in.
+    admin(&url, &["new-household", "Farm"]).await.unwrap();
+    server.login("b", "Emil").await;
+
+    sqlx::query("UPDATE households SET created_at = created_at - interval '25 hours'").execute(&pg).await.unwrap();
+    assert_eq!(start(&server, &keys[0]).await, 200);
+}
+
+#[tokio::test]
+async fn starting_a_household_checks_what_was_sent() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let key: String = sqlx::query_scalar("SELECT start_key FROM households").fetch_one(&pg).await.unwrap();
+    let with = |field: &str, value: &str| {
+        let mut request = start_request(&key);
+        request[field] = json!(value);
+        request
+    };
+    let long = "x".repeat(33);
+    for (field, bad) in [
+        ("household", ""), ("household", &long), ("household", "a\0b"), ("name", " "), ("name", &long[..25]), ("name", "\u{200B}"),
+        ("egg", ""), ("egg", &long[..17]), ("egg", "\u{2800}"), ("egg", "a\nb"), ("token", ""), ("token", "abcd"), ("token", &long), ("key", "a\0b"),
+    ] {
+        assert_eq!(server.post("", "start", with(field, bad)).await.0, 400, "{field} {bad:?}");
+    }
+    assert_eq!(households(&pg).await, 1);
+
+    // The error says which name it is about.
+    for (field, what) in [("household", "for your household of 1 to 32"), ("name", "for yourself of 1 to 24"), ("egg", "for your hamster of 1 to 16")] {
+        let req = reqwest::Client::new().post(format!("{}/api/start", server.base)).json(&with(field, &long));
+        assert_eq!(req.send().await.unwrap().text().await.unwrap(), format!("Pick a name {what} characters."));
+    }
+
+    let (mut without, mut null) = (start_request(&key), start_request(&key));
+    without.as_object_mut().unwrap().remove("tz");
+    null["tz"] = Value::Null;
+    for (request, tz) in [
+        (with("tz", "Asia/Tokyo"), "Asia/Tokyo"), (with("tz", "Mars/Olympus"), "Europe/Copenhagen"), (with("tz", ""), "Europe/Copenhagen"),
+        (with("tz", "a\0b"), "Europe/Copenhagen"), (without, "Europe/Copenhagen"), (null, "Europe/Copenhagen"),
+    ] {
+        assert_eq!(server.post("", "start", request).await.0, 200);
+        let saved: String = sqlx::query_scalar("SELECT tz FROM households ORDER BY id DESC LIMIT 1").fetch_one(&pg).await.unwrap();
+        assert_eq!(saved, tz);
+    }
+
+    // Wrong keys count as wrong codes do, and a household's code is not a key.
+    let from = async |key: &str, path: &str, body: Value| {
+        let req = reqwest::Client::new().post(format!("{}/api/{path}", server.base)).header("x-real-ip", "198.51.100.1");
+        let mut body = body;
+        if path == "start" {
+            body["key"] = json!(key);
+        }
+        req.json(&body).send().await.unwrap().status().as_u16()
+    };
+    for wrong in ["", "secret-code", &key.to_uppercase(), &key[1..], "undefined"] {
+        assert_eq!(from(wrong, "start", start_request("")).await, 401, "{wrong}");
+        assert_eq!(from("", "start/check", json!({ "key": wrong })).await, 401);
+    }
+    assert_eq!(from("", "start/check", json!({ "key": key })).await, 429);
+    assert_eq!(from(&key, "start", start_request("")).await, 429);
+    assert_eq!(from("", "code", json!({ "code": "secret-code" })).await, 429);
+    assert_eq!(households(&pg).await, 7);
+}
+
+#[tokio::test]
+async fn a_start_link_is_no_way_around_the_guess_limits() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let client = reqwest::Client::new();
+    let key: String = sqlx::query_scalar("SELECT start_key FROM households").fetch_one(&pg).await.unwrap();
+    let start = async |key: &str| {
+        let token = server.post("", "start", start_request(key)).await.1["token"].as_str().unwrap().to_string();
+        let home = server.get(&token, "household").await;
+        (token, home["startKey"].as_str().unwrap().to_string(), home["code"].as_str().unwrap().to_string())
+    };
+    // One started by the other, and someone who only got the other's code.
+    let (child, child_key, child_code) = start(&key).await;
+    let (grandchild, ..) = start(&child_key).await;
+    let guest = server.login(&child_code, "Bo").await;
+    let family = server.login("secret-code", "Emil").await;
+
+    let use_app = async |token: &str, ip: &str| {
+        let req = client.get(format!("{}/api/state", server.base)).bearer_auth(token).header("x-real-ip", ip);
+        assert_eq!(req.send().await.unwrap().status(), 200);
+    };
+    let guess = async |code: &str, ip: &str| {
+        let req = client.post(format!("{}/api/code", server.base)).header("x-real-ip", ip).json(&json!({ "code": code }));
+        req.send().await.unwrap().status().as_u16()
+    };
+    let mut answered = 0;
+    for i in 0..40 {
+        let ip = format!("198.51.100.{i}");
+        for token in [&child, &grandchild, &guest] {
+            use_app(token, &ip).await;
+        }
+        for _ in 0..12 {
+            answered += (guess("wrong", &ip).await == 401) as u32;
+        }
+        assert_eq!(answered, 300.min((i + 1) * 10));
+    }
+    assert_eq!(guess("secret-code", "198.51.100.99").await, 429);
+
+    // Where a family's phone is too, it still counts.
+    use_app(&family, "198.51.100.0").await;
+    use_app(&child, "198.51.100.0").await;
+    assert_eq!(guess("secret-code", "198.51.100.0").await, 200);
+}
+
+#[tokio::test]
+async fn one_household_can_only_store_so_much() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let ids = [add_household(&pg, "a", &adult(Utc::now())).await, add_household(&pg, "b", &adult(Utc::now())).await];
+    let login = async |code: &str, name: &str| server.post("", "login", json!({ "passcode": code, "name": name })).await.0.as_u16();
+    let count = async |table: &str| -> i64 {
+        let sql = format!("SELECT count(*) FROM {table} WHERE household_id = $1");
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(ids[0]).fetch_one(&pg).await.unwrap()
+    };
+
+    // Members, many at once.
+    let (emil, maja) = (server.login("a", "Emil").await, server.login("a", "Maja").await);
+    let mut all = tokio::task::JoinSet::new();
+    for i in 0..30 {
+        let body = json!({ "passcode": "a", "name": format!("Guest {i}") });
+        let req = reqwest::Client::new().post(format!("{}/api/login", server.base)).json(&body);
+        all.spawn(async move { req.send().await.unwrap().status().as_u16() });
+    }
+    let statuses = all.join_all().await;
+    assert_eq!((statuses.iter().filter(|s| **s == 200).count(), statuses.iter().filter(|s| **s == 400).count()), (18, 12));
+    assert_eq!(count("members").await, 20);
+    assert_eq!((login("a", "One more").await, login("a", " emil ").await, login("b", "One more").await), (400, 200, 200));
+
+    // Logins of one member: the oldest go.
+    for _ in 0..50 {
+        assert_eq!(login("a", "Maja").await, 200);
+    }
+    assert_eq!(server.post(&maja, "action", json!({ "type": "pet" })).await.0, 401);
+    let sessions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM sessions JOIN members m ON m.id = member_id WHERE m.name = 'Maja'").fetch_one(&pg).await.unwrap();
+    assert_eq!(sessions, 50);
+    let maja = server.login("a", "Maja").await;
+
+    // What a subscription may look like.
+    let sub = |endpoint: &str, p256dh: &str, auth: &str| json!({ "endpoint": endpoint, "keys": { "p256dh": p256dh, "auth": auth } });
+    let device = |name: &str| format!("https://fcm.googleapis.com/fcm/send/{name}");
+    let subscribe = async |token: &str, body: Value| server.post(token, "push/subscribe", body).await.0.as_u16();
+    let long = "x".repeat(2049);
+    for bad in [
+        sub(&device(&long[..2048]), "p", "a"), sub(&device("a"), &long[..129], "a"), sub(&device("a"), "p", &long[..65]),
+        sub("https://push.example/a", "p", "a"), sub("http://fcm.googleapis.com/a", "p", "a"), sub("https://127.0.0.1/a", "p", "a"),
+    ] {
+        assert_eq!(subscribe(&emil, bad).await, 400);
+    }
+    assert_eq!(subscribe(&emil, sub(&device(&long[..2048 - device("").len()]), &long[..128], &long[..64])).await, 204);
+    server.post(&emil, "push/unsubscribe", json!({ "endpoint": device(&long[..2048 - device("").len()]) })).await;
+
+    // When it is full, a member's own oldest device goes, and someone without any takes the place of the oldest.
+    assert_eq!(subscribe(&emil, sub(&device("emil"), "p", "a")).await, 204);
+    for i in 0..19 {
+        assert_eq!(subscribe(&maja, sub(&device(&format!("maja{i}")), "p", "a")).await, 204);
+    }
+    assert_eq!(count("push_subs").await, 20);
+    let mut all = tokio::task::JoinSet::new();
+    for i in 19..40 {
+        let req = reqwest::Client::new().post(format!("{}/api/push/subscribe", server.base)).bearer_auth(&maja);
+        let req = req.json(&sub(&device(&format!("maja{i}")), "p", "a"));
+        all.spawn(async move { req.send().await.unwrap().status().as_u16() });
+    }
+    assert_eq!(all.join_all().await, [204; 21]);
+    assert_eq!(count("push_subs").await, 20);
+    let has = async |name: &str| -> bool {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM push_subs WHERE endpoint = $1)").bind(device(name)).fetch_one(&pg).await.unwrap()
+    };
+    assert!(has("emil").await && !has("maja0").await);
+    let name: String = sqlx::query_scalar("SELECT name FROM members WHERE household_id = $1 AND name LIKE 'Guest%' LIMIT 1")
+        .bind(ids[0]).fetch_one(&pg).await.unwrap();
+    let guest = server.login("a", &name).await;
+    assert_eq!(subscribe(&guest, sub(&device("guest"), "p", "a")).await, 204);
+    assert!(has("guest").await);
+    assert_eq!(count("push_subs").await, 20);
+
+    // Cuddles in the Meadow, whose diaries are never trimmed.
+    add_pet(&pg, ids[0], &adult(Utc::now()), true).await;
+    let pet: i64 = sqlx::query_scalar("SELECT id FROM pets WHERE household_id = $1 AND moved_to_meadow_at IS NOT NULL")
+        .bind(ids[0]).fetch_one(&pg).await.unwrap();
+    sqlx::query("INSERT INTO events (household_id, pet_id, at, who, text) SELECT $1, $2, now(), 'Emil', 'x' FROM generate_series(1, 297)")
+        .bind(ids[0]).bind(pet).execute(&pg).await.unwrap();
+    for i in 0..6 {
+        let token = if i % 2 == 0 { &emil } else { &maja };
+        assert_eq!(server.post(token, &format!("meadow/{pet}/cuddle"), json!({})).await.0, 200);
+    }
+    let lines: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE pet_id = $1").bind(pet).fetch_one(&pg).await.unwrap();
+    assert_eq!(lines, 300);
+}
+
+#[tokio::test]
+async fn a_flood_of_starts_leaves_room_for_everyone_else() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let token = server.login("secret-code", "Emil").await;
+    let key: String = sqlx::query_scalar("SELECT start_key FROM households").fetch_one(&pg).await.unwrap();
+
+    // Another server is busy with one, so nobody gets a turn.
+    let mut hold = pg.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(0x7374617274_i64).execute(&mut *hold).await.unwrap();
+    let mut flood = tokio::task::JoinSet::new();
+    for _ in 0..40 {
+        let req = reqwest::Client::new().post(format!("{}/api/start", server.base)).json(&start_request(&key));
+        flood.spawn(async move {
+            let res = req.send().await.unwrap();
+            (res.status().as_u16(), res.text().await.unwrap())
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let since = std::time::Instant::now();
+    assert_eq!(server.get(&token, "state").await["stage"], "egg");
+    assert!(since.elapsed() < Duration::from_secs(1), "{:?}", since.elapsed());
+    for _ in 0..39 {
+        let (status, text) = flood.join_next().await.unwrap().unwrap();
+        assert!(status == 429 && text.contains("busy"), "{status} {text}");
+    }
+    assert!(since.elapsed() < Duration::from_secs(4));
+    hold.commit().await.unwrap();
+    assert_eq!(flood.join_next().await.unwrap().unwrap().0, 200);
+    assert_eq!(households(&pg).await, 2);
 }

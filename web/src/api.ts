@@ -1,5 +1,5 @@
 import { TREASURES } from "./game/treasures";
-import type { ActionType, Decoration, FoodId, FoundTreasure, GameId, GiftResult, Household, MeadowPet, PetCard, PetEvent, PetView, Reaction, TreasureId } from "./types";
+import type { ActionType, Decoration, FoodId, FoundTreasure, GameId, GiftResult, Household, Invited, MeadowPet, PetCard, PetEvent, PetView, Reaction, TreasureId } from "./types";
 
 export class UnauthorizedError extends Error {
   constructor() {
@@ -19,6 +19,11 @@ export class ApiError extends Error {
 /** The server's own words, when it refused what was typed. */
 export function refusal(e: unknown): string | null {
   return e instanceof ApiError && (e.status === 400 || e.status === 429) ? e.message : null;
+}
+
+/** What to say when a start link wasn't accepted. */
+export function startError(e: unknown): string {
+  return e instanceof UnauthorizedError ? "This link doesn't work any more. Ask for a new one." : codeError(e);
 }
 
 /** What to say when a code wasn't accepted. */
@@ -60,10 +65,17 @@ async function request<T>(path: string, { method = "GET", body, token, sent }: R
 
 export const api = {
   /** The household with this code, and who is in it. */
-  code: (code: string) => request<Household & { members: string[] }>("/api/code", { method: "POST", body: { code } }),
+  code: (code: string) => request<Invited>("/api/code", { method: "POST", body: { code } }),
 
   login: (passcode: string, name: string) =>
     request<{ token: string; name: string }>("/api/login", { method: "POST", body: { passcode, name } }),
+
+  /** Throws when a start link doesn't work, or was used too often today. */
+  checkStart: (key: string) => request<void>("/api/start/check", { method: "POST", body: { key } }),
+
+  /** Starts a household with the key from a start link. Asking again with the same `token` never makes a second one. */
+  start: (start: { key: string; token: string; household: string; name: string; egg: string; tz: string }) =>
+    request<{ token: string; name: string }>("/api/start", { method: "POST", body: start }),
 
   state: (token: string) => {
     const early = window.early;

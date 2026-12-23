@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use reqwest::redirect::Policy;
 use web_push::{
     request_builder, ContentEncoding, PartialVapidSignatureBuilder, SubscriptionInfo, VapidSignatureBuilder,
     WebPushMessageBuilder,
@@ -11,6 +12,22 @@ use web_push::{
 
 use crate::db::PushSub;
 use crate::notify::Note;
+
+/// The push services of Apple, Google, Mozilla and Microsoft.
+pub const HOSTS: &str = "push.apple.com fcm.googleapis.com push.services.mozilla.com notify.windows.com";
+
+/// Whether this is an https address at one of `hosts` or below it. Without this, anyone logged in could make the server
+/// send requests to any address.
+pub fn known_service(endpoint: &str, hosts: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(endpoint) else { return false };
+    let host = url.host_str().unwrap_or("");
+    // Only as a browser writes it, so nothing else can read another host in it.
+    url.as_str() == endpoint
+        && url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && hosts.split_whitespace().any(|known| host.strip_suffix(known).is_some_and(|sub| sub.is_empty() || sub.ends_with('.')))
+}
 
 pub struct Pusher {
     private_key: String,
@@ -28,7 +45,9 @@ pub enum Delivery {
 impl Pusher {
     pub fn new(private_key: String, public_key: String, subject: String) -> Result<Self> {
         VapidSignatureBuilder::from_base64_no_sub(&private_key).context("VAPID_PRIVATE_KEY is not a valid key")?;
-        Ok(Pusher { private_key, public_key, subject, http: reqwest::Client::builder().timeout(Duration::from_secs(20)).build()? })
+        // A redirect could lead anywhere, see `known_service`.
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).redirect(Policy::none()).build()?;
+        Ok(Pusher { private_key, public_key, subject, http })
     }
 
     pub async fn send(&self, sub: &PushSub, note: &Note) -> Result<Delivery> {
@@ -64,4 +83,29 @@ pub fn gen_vapid() -> Result<()> {
     println!("VAPID_PRIVATE_KEY={private}");
     println!("VAPID_PUBLIC_KEY={}", URL_SAFE_NO_PAD.encode(public.get_public_key()));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_known_push_services() {
+        for good in [
+            "https://web.push.apple.com/QGuQyavXutnMH",
+            "https://fcm.googleapis.com/fcm/send/c1KrmpTuRm:APA91bHd-_x",
+            "https://updates.push.services.mozilla.com/wpush/v2/gAAAAA",
+            "https://wns2-par02p.notify.windows.com/w/?token=BQYAAAD%2fabc%3d%3d",
+        ] {
+            assert!(known_service(good, HOSTS), "{good}");
+        }
+        for bad in [
+            "http://fcm.googleapis.com/x", "https://evilpush.apple.com/x", "https://push.apple.com.evil.example/x",
+            "https://fcm.googleapis.com@evil.example/x", "https://me@fcm.googleapis.com/x", "https://fcm.googleapis.com:8443/x",
+            "https://evil.example\\@fcm.googleapis.com/x", "https://fcm.googleapis.com\\.evil.example/x", "https://fcm.googleapis.com./x",
+            "https://googleapis.com/x", "https://127.0.0.1/x", "https://evil.example/fcm.googleapis.com", "fcm.googleapis.com", "",
+        ] {
+            assert!(!known_service(bad, HOSTS), "{bad}");
+        }
+    }
 }

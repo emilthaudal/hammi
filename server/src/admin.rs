@@ -15,7 +15,7 @@ async fn pool() -> Result<PgPool> {
 
 pub async fn new_household(name: &str, tz: &str) -> Result<()> {
     ensure!(!name.starts_with('-'), "{name} is not a household name");
-    let name = api::clean_name(name, api::HOUSEHOLD_NAME_MAX).map_err(|e| anyhow!(e.1))?;
+    let name = api::clean_name("name", name, api::HOUSEHOLD_NAME_MAX).map_err(|e| anyhow!(e.1))?;
     let tz: Tz = tz.parse().map_err(|e| anyhow!("--tz: {e}"))?;
     let mut tx = pool().await?.begin().await?;
     // The first household is made by the server itself, which may have an old pet to import into it.
@@ -23,20 +23,18 @@ pub async fn new_household(name: &str, tz: &str) -> Result<()> {
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM households)").fetch_one(&mut *tx).await.context("start the server once first")?;
     ensure!(started, "start the server once first: it creates the first household");
 
-    let code = codes::generate();
-    let id = setup::insert_household(&mut tx, &name, &code, tz, &[]).await?;
-    setup::lay_egg(&mut tx, id, &Pet::new(Utc::now(), rand::random())).await?;
+    let (id, code) = setup::new_household(&mut tx, &name, tz, &Pet::new(Utc::now(), rand::random())).await?;
     tx.commit().await?;
 
     print_invite(id, &name, &code);
     Ok(())
 }
 
-/// Replaces a household's code. Everyone who is logged in stays logged in.
+/// Replaces a household's code, and the key in its link for starting a new household. Everyone who is logged in stays logged in.
 pub async fn new_code(id: &str) -> Result<()> {
     let id: i64 = id.parse().context("the household's id is a number, see `hammi-server households`")?;
     let code = codes::generate();
-    let name: Option<String> = sqlx::query_scalar("UPDATE households SET code = $1 WHERE id = $2 RETURNING name")
+    let name: Option<String> = sqlx::query_scalar("UPDATE households SET code = $1, start_key = DEFAULT WHERE id = $2 RETURNING name")
         .bind(&code)
         .bind(id)
         .fetch_optional(&pool().await?)

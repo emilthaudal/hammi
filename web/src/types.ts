@@ -7,7 +7,14 @@ export type Mood = "happy" | "okay" | "sad";
 
 export type PetEvent = { at: string; who: string; text: string };
 
-export type Household = { name: string; code: string };
+export type Household = {
+  name: string;
+  code: string;
+  /** For the link that lets someone start a household of their own. */
+  startKey: string;
+};
+/** What someone with the code may see before logging in. */
+export type Invited = Pick<Household, "name" | "code"> & { members: string[] };
 
 export type PetView = {
   id: number;

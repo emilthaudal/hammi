@@ -107,6 +107,14 @@ export function HowToPlay({ petName }: { petName: string }) {
       </details>
 
       <details>
+        <summary>Family and friends</summary>
+        <p>
+          In Settings you can <strong>invite someone</strong> to look after {petName} with you, or give them{" "}
+          <strong>a hamster of their own</strong>: a new egg in their own household.
+        </p>
+      </details>
+
+      <details>
         <summary>The games</summary>
         <ul className="game-help">
           {GAMES.map((g) => (

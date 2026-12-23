@@ -70,8 +70,8 @@ struct Counts {
     since: Instant,
     total: u32,
     by_address: HashMap<IpAddr, u32>,
-    /// Addresses where someone is logged in. The ceiling doesn't apply to them, so an attack from elsewhere can't keep
-    /// a family from logging in at home.
+    /// Addresses where someone is logged in, other than to a household from a start link. The ceiling doesn't apply to them,
+    /// so an attack from elsewhere can't keep a family from logging in at home.
     homes: HashSet<IpAddr>,
 }
 
