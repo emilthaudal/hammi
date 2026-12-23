@@ -1,4 +1,4 @@
-//! Everything stored in Postgres. A pet is only ever changed through `World`, which holds a lock on its row.
+//! Everything stored in Postgres. A pet is only ever changed through `World`, which then holds a lock on its row.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -139,7 +139,7 @@ impl Turns {
     }
 }
 
-/// A household's pet, locked and brought up to `now`. Nothing is saved until `commit`.
+/// A household's pet, brought up to `now`, and locked unless it is only for a `look`. Nothing is saved until `commit`.
 pub struct World {
     pub tx: Transaction<'static, Postgres>,
     household_id: i64,
@@ -160,6 +160,8 @@ pub struct World {
     home: String,
     pub pet: Pet,
     pub notify: NotifyState,
+    /// Whether anything but time has passed since the pet was saved: something happened, or it brought something home.
+    pub news: bool,
     /// Kept until the transaction above is over. The ticker and a household that is being started have none.
     pub turn: Option<Turn>,
 }
@@ -172,57 +174,83 @@ impl World {
 
     /// Like `open`, in a transaction that has already begun.
     pub async fn open_in(mut tx: Transaction<'static, Postgres>, clock: &Clock, household_id: i64) -> Result<Self> {
-        let sql = "SELECT p.id, p.pet, p.notify, h.name, h.tz, h.special_days,
-                       ARRAY(SELECT id FROM pets WHERE household_id = h.id AND moved_to_meadow_at IS NOT NULL ORDER BY id)
-                   FROM pets p JOIN households h ON h.id = p.household_id
-                   WHERE p.household_id = $1 AND p.moved_to_meadow_at IS NULL
-                   FOR UPDATE OF p";
-        let mut row = sqlx::query_as(sql).bind(household_id).fetch_optional(&mut *tx).await.context("loading the pet")?;
-        if row.is_none() {
-            // The pet moved to the Meadow while we waited for its lock. A second look finds the new egg.
-            row = sqlx::query_as(sql).bind(household_id).fetch_optional(&mut *tx).await.context("loading the pet")?;
+        // When the pet moves to the Meadow while we wait for its lock, a second try finds the new egg.
+        for _ in 0..2 {
+            let sql = "SELECT 1 FROM pets WHERE household_id = $1 AND moved_to_meadow_at IS NULL FOR UPDATE";
+            if sqlx::query(sql).bind(household_id).execute(&mut *tx).await.context("locking the pet")?.rows_affected() > 0 {
+                break;
+            }
         }
-        let (pet_id, Json(mut pet), Json(notify), home, tz, Json(special_days), meadow): (_, Json<Pet>, _, _, String, _, _) =
-            row.context("the household has no pet")?;
-        let tz = tz.parse().map_err(|e| anyhow::anyhow!("household time zone: {e}"))?;
+        let mut world = Self::load(tx, clock, household_id).await?;
+        let back = world.news;
+        world.advance().await?;
+        if back {
+            world.come_home().await?;
+        }
+        Ok(world)
+    }
+
+    /// The pet as it is now, only to show it: without a lock, and nothing is saved. None when there is something to save first,
+    /// which takes `open`, so that what is shown is always what is stored.
+    pub async fn look(pool: &PgPool, clock: &Clock, household_id: i64) -> Result<Option<Self>> {
+        // Everything shown comes from the same moment, and Postgres refuses to write.
+        let tx = pool.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
+        let mut world = Self::load(tx, clock, household_id).await?;
+        // Looking decides nothing that is up to chance.
+        world.tick(&mut || 1.0);
+        Ok((!world.news).then_some(world))
+    }
+
+    /// The pet as it was saved. To change it, the transaction must already have its lock: only a query after that is sure to see
+    /// what the one who had it before did.
+    async fn load(mut tx: Transaction<'static, Postgres>, clock: &Clock, household_id: i64) -> Result<Self> {
+        let sql = "SELECT p.id, p.pet, p.notify, h.name, h.tz, h.special_days,
+                       ARRAY(SELECT id FROM pets WHERE household_id = h.id AND moved_to_meadow_at IS NOT NULL ORDER BY id) AS meadow,
+                       (SELECT id FROM pets WHERE household_id = h.id AND housemate_since IS NOT NULL) AS housemate,
+                       ARRAY(SELECT o.id FROM friendships f JOIN pets o ON o.household_id = f.low + f.high - h.id
+                             WHERE (f.low = h.id OR f.high = h.id) AND f.waiting_for IS NULL
+                                 AND o.moved_to_meadow_at IS NULL AND o.pet->>'stage' <> 'egg' ORDER BY o.id) AS friends,
+                       (SELECT min(at) FROM outings WHERE household_id = h.id) AS back_at,
+                       v.guest, v.pet_id AS visitor, v.until, v.opened, v.hugged
+                   FROM pets p JOIN households h ON h.id = p.household_id LEFT JOIN friend_visits v ON v.household_id = h.id
+                   WHERE p.household_id = $1 AND p.moved_to_meadow_at IS NULL";
+        let row = sqlx::query(sql).bind(household_id).fetch_optional(&mut *tx).await.context("loading the pet")?;
+        let row = row.context("the household has no pet")?;
         // Read the clock only now that we have the lock, so time never runs backwards between lock holders.
         let now = clock.now();
-        // Asked only now for the same reason: the query above can have seen the visit as it was before we got the lock.
-        let sql = "SELECT ARRAY(SELECT p.id FROM friendships f JOIN pets p ON p.household_id = f.low + f.high - $1
-                             WHERE (f.low = $1 OR f.high = $1) AND f.waiting_for IS NULL
-                                 AND p.moved_to_meadow_at IS NULL AND p.pet->>'stage' <> 'egg' ORDER BY p.id),
-                       EXISTS (SELECT 1 FROM outings WHERE household_id = $1 AND at <= $2),
-                       v.guest, v.pet_id, v.until, v.opened, v.hugged,
-                       (SELECT id FROM pets WHERE household_id = $1 AND housemate_since IS NOT NULL)
-                   FROM (SELECT) AS one LEFT JOIN friend_visits v ON v.household_id = $1";
-        let row = sqlx::query(sql).bind(household_id).bind(now).fetch_one(&mut *tx).await.context("loading the friends")?;
-        let guest: Option<Json<Guest>> = row.try_get(2)?;
+        let Json(mut pet): Json<Pet> = row.try_get("pet")?;
+        let guest: Option<Json<Guest>> = row.try_get("guest")?;
         if guest.is_some() {
-            let (visitor, until, opened, hugged) = (row.try_get(3)?, row.try_get(4)?, row.try_get(5)?, row.try_get(6)?);
-            pet.friend_visit = Some(Visit { visitor, until, opened, hugged });
+            pet.friend_visit = Some(Visit {
+                visitor: row.try_get("visitor")?,
+                until: row.try_get("until")?,
+                opened: row.try_get("opened")?,
+                hugged: row.try_get("hugged")?,
+            });
         }
+        let Json(notify) = row.try_get("notify")?;
+        let Json(special_days) = row.try_get("special_days")?;
+        let tz: String = row.try_get("tz")?;
+        let back_at: Option<DateTime<Utc>> = row.try_get("back_at")?;
         let mut world = World {
             tx,
             household_id,
-            pet_id,
+            pet_id: row.try_get("id")?,
             now,
-            tz,
+            tz: tz.parse().map_err(|e| anyhow::anyhow!("household time zone: {e}"))?,
             special_days,
-            meadow,
-            housemate: row.try_get(7)?,
-            friends: row.try_get(0)?,
+            meadow: row.try_get("meadow")?,
+            housemate: row.try_get("housemate")?,
+            friends: row.try_get("friends")?,
             guest: guest.map(|Json(g)| g),
             stored_visit: pet.friend_visit.clone(),
-            home,
+            home: row.try_get("name")?,
             pet,
             notify,
+            news: back_at.is_some_and(|at| at <= now),
             turn: None,
         };
         world.welcome_housemate();
-        world.advance().await?;
-        if row.try_get(1)? {
-            world.come_home().await?;
-        }
         Ok(world)
     }
 
@@ -230,21 +258,21 @@ impl World {
     fn welcome_housemate(&mut self) {
         if self.housemate.is_some() && self.pet.visitor(self.now) == self.housemate {
             self.pet.end_visit(self.now);
+            self.news = true;
         }
     }
 
-    async fn advance(&mut self) -> Result<()> {
+    /// Bring the pet up to `now`, in memory only.
+    fn tick(&mut self, roll: &mut dyn FnMut() -> f64) -> Vec<Happening> {
         let in_meadow: Vec<i64> = self.meadow.iter().copied().filter(|id| Some(*id) != self.housemate).collect();
-        let happenings = self.pet.tick(
-            self.now,
-            &mut Ctx {
-                tz: self.tz,
-                special_days: &self.special_days,
-                meadow: &in_meadow,
-                friends: &self.friends,
-                roll: &mut || rand::random::<f64>(),
-            },
-        );
+        let mut ctx = Ctx { tz: self.tz, special_days: &self.special_days, meadow: &in_meadow, friends: &self.friends, roll };
+        let happenings = self.pet.tick(self.now, &mut ctx);
+        self.news |= !happenings.is_empty();
+        happenings
+    }
+
+    async fn advance(&mut self) -> Result<()> {
+        let happenings = self.tick(&mut || rand::random::<f64>());
         let name = self.pet.name.clone();
         for h in &happenings {
             let text = match h {
@@ -439,7 +467,7 @@ impl World {
         let line = if stays {
             format!("{who} found a little egg, and {} is {egg_name}'s big sibling now 💛", self.pet.name)
         } else {
-            to_the_meadow(who, &self.pet.name)
+            to_the_meadow(&self.pet.name)
         };
         self.add_event(self.now, who, &line).await?;
         self.save().await?;
@@ -470,9 +498,9 @@ impl World {
             (Some(new), old) => {
                 let line = format!("{who} asked {} to come home", self.elder(new).await?.name);
                 add_meadow_line(&mut self.tx, self.household_id, new, self.now, who, &format!("{line} 💛")).await?;
-                old.map_or(format!("{line} 💛"), |old| format!("{line}, and {old} went to the Meadow 🌼"))
+                old.map_or(format!("{line} 💛"), |old| format!("{line}, and {old} is in the Meadow now 🌼"))
             }
-            (None, Some(old)) => to_the_meadow(who, &old),
+            (None, Some(old)) => to_the_meadow(&old),
             (None, None) => return Ok(()),
         };
         self.add_event(self.now, who, &line).await?;
@@ -481,7 +509,7 @@ impl World {
 
     async fn set_housemate(&mut self, who: &str, new: Option<i64>) -> Result<()> {
         if let Some(old) = self.housemate {
-            let line = to_the_meadow(who, &self.elder(old).await?.name);
+            let line = to_the_meadow(&self.elder(old).await?.name);
             add_meadow_line(&mut self.tx, self.household_id, old, self.now, who, &line).await?;
             sqlx::query("UPDATE pets SET housemate_since = NULL WHERE id = $1").bind(old).execute(&mut *self.tx).await?;
         }
@@ -641,8 +669,8 @@ async fn merge_event(db: &mut PgConnection, pet_id: i64, now: DateTime<Utc>, who
     Ok(false)
 }
 
-fn to_the_meadow(who: &str, name: &str) -> String {
-    format!("{who} walked {name} to the Meadow 🌼")
+fn to_the_meadow(name: &str) -> String {
+    format!("{name} is in the Meadow now, and can come home whenever you like 🌼")
 }
 
 /// Add a line, or count up the one before it, in the diary of a pet in the Meadow, which is never trimmed. On a day with very

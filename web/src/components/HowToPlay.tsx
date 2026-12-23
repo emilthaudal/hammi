@@ -105,7 +105,7 @@ export function HowToPlay({ petName }: { petName: string }) {
       <details>
         <summary>Forms, colours and the album</summary>
         <p>
-          Every egg hatches with its own <strong>fur colour</strong>, and some are rare. When a hamster is four days old it grows
+          You never know which <strong>fur colour</strong> is in an egg until it hatches, and some are rare. When a hamster is four days old it grows
           up into one of several <strong>forms</strong>. Which one depends on how you look after it, and they are all good. A few
           are secret.
         </p>

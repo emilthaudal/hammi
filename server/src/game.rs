@@ -757,7 +757,11 @@ impl Pet {
             self.wish = None;
         }
         let hour = at.with_timezone(&tz).hour();
-        if self.wish.is_none() && !self.asleep && (9..20).contains(&hour) && (ctx.roll)() < WISH_CHANCE_PER_MINUTE {
+        // Chance gets one roll in every clock minute, by the step that enters it, so it makes no difference how often someone does
+        // something: a wish doesn't come any sooner, and a friend can't tell from its pet's visits when someone here was around.
+        let minute = whole_minute(at);
+        let new_minute = minute > self.last_tick;
+        if new_minute && self.wish.is_none() && !self.asleep && (9..20).contains(&hour) && (ctx.roll)() < WISH_CHANCE_PER_MINUTE {
             let mut options = vec![ActionKind::Snack, ActionKind::Pet];
             if self.fullness < 80.0 {
                 options.push(ActionKind::Meal);
@@ -774,14 +778,11 @@ impl Pet {
             out.push(Happening::Wished(kind));
         }
 
-        // One roll in every clock minute, by the step that enters it. Every look at the pet is a step too, and a friend must not
-        // be able to tell from its pet's visits when someone here was looking.
-        let minute = whole_minute(at);
         // Early enough in the day, and with enough energy, to be over before Hammi sleeps.
         let free = [&self.visit, &self.friend_visit].into_iter().flatten().all(|v| v.opened && minute - v.until >= VISIT_GAP);
         let guests = ctx.meadow.len() + ctx.friends.len();
         let up = !self.asleep && !self.lights_off && self.groggy_since.is_none() && self.energy > 30.0;
-        if minute > self.last_tick && guests > 0 && free && up && (9..18).contains(&hour) && (ctx.roll)() < VISIT_CHANCE_PER_MINUTE {
+        if new_minute && guests > 0 && free && up && (9..18).contains(&hour) && (ctx.roll)() < VISIT_CHANCE_PER_MINUTE {
             let i = ((ctx.roll)() * guests as f64) as usize;
             let visit = |visitor| Some(Visit { visitor, until: minute + VISIT_LASTS, opened: false, hugged: false });
             if let Some(&elder) = ctx.meadow.get(i) {
@@ -1378,6 +1379,22 @@ mod tests {
             let seen = elders + friendly;
             assert!((80..=120).contains(&seen), "{seen} visits in 100 weeks with {} friends", friends.len());
             assert_eq!((elders > 0, friendly > 0), (!meadow.is_empty(), !friends.is_empty()));
+        }
+    }
+
+    #[test]
+    fn a_wish_gets_one_chance_a_minute_however_often_someone_does_something() {
+        for every in [2_000, 5_000, 59_990, 60_000, 60_010] {
+            let (mut p, mut now, mut rolls) = (hatched(noon()), noon(), 0);
+            while now < noon() + Duration::hours(1) {
+                now = (now + Duration::milliseconds(every)).min(noon() + Duration::hours(1));
+                let roll = &mut || {
+                    rolls += 1;
+                    1.0
+                };
+                p.tick(now, &mut Ctx { tz: TZ, special_days: &[], meadow: &[], friends: &[], roll });
+            }
+            assert_eq!(rolls, 60, "every {every} ms");
         }
     }
 

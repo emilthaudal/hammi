@@ -115,8 +115,11 @@ export function GameScreen({ session, onLogout }: Props) {
   );
 
   const refresh = useCallback(async () => {
+    const before = latestPet.current;
     try {
-      update(await api.state(session.token));
+      const state = await api.state(session.token);
+      // While this was under way an action was answered, and this may be from before it.
+      if (latestPet.current === before) update(state);
       setToast(null);
     } catch (e) {
       fail(e);
@@ -447,7 +450,7 @@ export function GameScreen({ session, onLogout }: Props) {
         )}
         {moved && (
           <p className="gift-result">
-            {moved} is on the way to the Meadow.{" "}
+            {moved} is in the Meadow, and can come home whenever you like.{" "}
             <button type="button" className="link inline" onClick={() => setInMeadow(true)}>
               Visit
             </button>

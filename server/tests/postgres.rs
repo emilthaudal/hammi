@@ -750,6 +750,91 @@ async fn concurrent_actions_on_two_servers_all_count() {
     assert_eq!(statuses, [200, 409], "one gift a day");
 }
 
+/// The transaction that last wrote the pet, and how many diary lines there are.
+async fn written(pg: &PgPool, household: i64) -> (String, i64) {
+    let sql = "SELECT xmin::text, (SELECT count(*) FROM events) FROM pets WHERE household_id = $1 AND moved_to_meadow_at IS NULL";
+    sqlx::query_as(sql).bind(household).fetch_one(pg).await.unwrap()
+}
+
+#[tokio::test]
+async fn looking_writes_nothing_and_waits_for_nobody() {
+    let (url, pg) = database().await;
+    // From here on the ticker stays away for a minute.
+    let server = Server::start(&url, &[]).await;
+    let (homes, [emil, _]) = two_homes(&server, &pg).await;
+    make_friends(&pg, homes[0], homes[1]).await;
+    let stella = add_elder(&pg, homes[0], "Stella").await;
+    assert_eq!(server.post(&emil, "housemate", json!({ "pet": stella, "insteadOf": null })).await.0, 200);
+    let_visit(&pg, homes).await;
+    // Neither the pet nor who lives there with it.
+    let rows = async || -> Vec<String> {
+        sqlx::query_scalar("SELECT id || ' ' || xmin::text FROM pets ORDER BY id").fetch_all(&pg).await.unwrap()
+    };
+    let before = (written(&pg, homes[0]).await, rows().await);
+    for _ in 0..100 {
+        let state = server.get(&emil, "state").await;
+        assert_eq!((&state["visitor"]["name"], &state["housemate"]["name"]), (&json!("Pip"), &json!("Stella")));
+    }
+    assert_eq!((written(&pg, homes[0]).await, rows().await), before);
+
+    // Time passes all the same, also while someone else holds the pet.
+    let mut hold = pg.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM pets FOR UPDATE").execute(&mut *hold).await.unwrap();
+    let look = async || {
+        let state = tokio::time::timeout(Duration::from_secs(2), server.get(&emil, "state")).await.expect("a look waits for a lock");
+        (time(state["serverTime"].as_str().unwrap()), state["ageDays"].as_f64().unwrap())
+    };
+    let first = look().await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let second = look().await;
+    assert!(second.0 > first.0 && second.1 > first.1, "{first:?} {second:?}");
+}
+
+/// Two people look all the time, each at another server, while something is about to happen.
+#[tokio::test]
+async fn a_look_at_the_moment_something_happens_shows_what_is_stored_once() {
+    let (url, pg) = database().await;
+    let servers = [Server::start(&url, &[]).await, Server::start(&url, &[]).await];
+    let started = std::time::Instant::now();
+    let ago = |at: DateTime<Utc>, minutes: i64| at - chrono::Duration::minutes(minutes);
+    type Moment = fn(DateTime<Utc>, &dyn Fn(DateTime<Utc>, i64) -> DateTime<Utc>) -> Value;
+    let moments: [(&str, Moment); 4] = [
+        ("% hatched!", |at, ago| json!({ "stage": "egg", "hatched_at": null, "form": null, "egg_found_at": ago(at, 5) })),
+        ("% grew up into a %", |at, ago| json!({ "stage": "kid", "hatched_at": ago(at, 96 * 60), "form": null, "birthdays": 0 })),
+        ("% fell asleep", |at, ago| json!({ "energy": 5.0, "groggy_since": ago(at, 10) })),
+        // Asleep it gets 15 an hour.
+        ("% woke up", |_, _| json!({ "asleep": true, "napping": true, "energy": 100.0 - 15.0 * 2.0 / 3600.0 })),
+    ];
+    for (line, moment) in moments {
+        let household = add_household(&pg, line, &adult(Utc::now())).await;
+        let tokens = [servers[0].login(line, "Emil").await, servers[1].login(line, "Maja").await];
+        let now = Utc::now();
+        let mut fields = moment(now + chrono::Duration::seconds(2), &ago);
+        fields["last_tick"] = json!(now);
+        set_pet(&pg, household, fields).await;
+        let before = written(&pg, household).await;
+
+        let seen = |state: &Value| ["stage", "form", "asleep"].map(|field| state[field].clone());
+        let old = seen(&active_pet(&pg, household).await.1);
+        let mut looks = 0;
+        loop {
+            let (one, two) = tokio::join!(servers[0].get(&tokens[0], "state"), servers[1].get(&tokens[1], "state"));
+            let stored = seen(&active_pet(&pg, household).await.1);
+            for state in [&one, &two] {
+                assert!(seen(state) == old || seen(state) == stored, "{line}: {state} is not what is stored");
+            }
+            if seen(&one) != old && seen(&two) != old {
+                break;
+            }
+            looks += 1;
+            assert!(started.elapsed() < Duration::from_secs(50), "{line}: only the ticker noticed");
+        }
+        assert!(looks > 0, "{line}: too late to see it before");
+        assert_ne!(written(&pg, household).await, before);
+        assert_eq!(diary(&pg, household, line).await.len(), 1, "{line}");
+    }
+}
+
 #[tokio::test]
 async fn two_servers_push_once_and_a_broken_pet_stops_nobody_else() {
     let (url, pg) = database().await;
@@ -881,7 +966,7 @@ async fn the_live_pet_is_offered_an_egg_quietly_and_moves_with_everything() {
     let diary = server.get(&token, &format!("meadow/{id}")).await["events"].clone();
     assert_eq!(diary.as_array().unwrap().len() as i64, kept + 1, "cuddles are merged and nothing is trimmed");
     assert_eq!(diary[0]["text"], "Emil cuddled Nibbles (×2)");
-    assert_eq!(diary[1]["text"], "Emil walked Nibbles to the Meadow 🌼");
+    assert_eq!(diary[1]["text"], "Nibbles is in the Meadow now, and can come home whenever you like 🌼");
     assert_eq!(server.get(&token, "treasures").await, treasures);
     sqlx::query("INSERT INTO events (household_id, pet_id, at, who, text) SELECT $1, $2, now(), 'Emil', 'n ' || n FROM generate_series(1, 600) n")
         .bind(household)
@@ -2236,8 +2321,8 @@ async fn a_friend_goes_home_when_the_pet_is_an_egg_asleep_or_in_the_dark() {
         }
     }
     assert_eq!(diary(&pg, homes[0], "%hug%").await, []);
-    // What it left stays.
-    server.get(&emil, "state").await;
+    // What it left stays. Someone tidies up, because a look alone saves nothing.
+    server.post(&emil, "action", json!({ "type": "clean" })).await;
     set_pet(&pg, homes[0], json!({ "lights_off": false })).await;
     assert_eq!(server.get(&emil, "state").await["presentFrom"], "Pip");
 }
@@ -2501,6 +2586,9 @@ async fn a_housemate_does_not_visit() {
         let state = if already_home { server.get(&token, "state").await } else { come().await };
         assert_eq!((&state["visitor"], &state["housemate"]["name"]), (&Value::Null, &json!("Stella")));
         assert_eq!(state["presentFrom"], "Stella", "what it brought is still there");
+        let before = written(&pg, home).await;
+        server.get(&token, "state").await;
+        assert_eq!(written(&pg, home).await, before, "that is saved once");
         assert_eq!(server.post(&token, "present", json!({})).await.0, 200);
     }
     set_pet(&pg, home, json!({ "visit": null })).await;
