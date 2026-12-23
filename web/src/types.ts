@@ -1,5 +1,8 @@
 export type Stage = "egg" | "baby" | "kid" | "adult";
 export type Form = "chonky" | "zoomy" | "fluffy" | "snuggly";
+/** Shown instead of the form. */
+export type SecretForm = "blossom" | "dreamy" | "curious" | "starry";
+export type Fur = "honey" | "snow" | "cocoa" | "marmalade" | "cookie" | "midnight";
 export type Mood = "happy" | "okay" | "sad";
 
 export type PetEvent = { at: string; who: string; text: string };
@@ -11,6 +14,9 @@ export type PetView = {
   name: string;
   stage: Stage;
   form: Form | null;
+  secretForm: SecretForm | null;
+  /** Null in an egg, and for a pet from before there were colours, which looks like honey. */
+  fur: Fur | null;
   hatchesAt: string | null;
   ageDays: number;
   fullness: number;
@@ -32,15 +38,15 @@ export type PetView = {
   eggOffered: boolean;
 };
 
-/** A former pet, living in the Meadow for good. */
-export type MeadowPet = {
-  id: number;
-  name: string;
-  form: Form | null;
+/** A pet that has hatched, now or before. */
+export type PetCard = Pick<PetView, "id" | "name" | "form" | "secretForm" | "fur" | "favouriteFood"> & {
   hatchedAt: string;
-  movedAt: string;
-  favouriteFood: FoodId | null;
+  /** When it moved to the Meadow; null for the pet at home. */
+  movedAt: string | null;
 };
+
+/** A former pet, living in the Meadow for good. */
+export type MeadowPet = PetCard & { movedAt: string };
 
 export type FoodId = "seeds" | "carrot" | "corn" | "sunflower" | "strawberry" | "peanut";
 export type Wish = "meal" | "snack" | "play" | "clean" | "pet";

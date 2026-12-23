@@ -102,7 +102,7 @@ mod tests {
     }
 
     fn hungry_pet() -> Pet {
-        let mut p = Pet::new(at(9));
+        let mut p = Pet::new(at(9), 0.0);
         p.stage = Stage::Baby;
         p.fullness = 10.0;
         p

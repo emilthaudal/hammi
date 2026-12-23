@@ -86,6 +86,44 @@ Adult `form` is picked from what kind of care Hammi got (counters accumulated fr
 | `fluffy` | cleans | extra fluffy fur, little bow |
 | `snuggly` | pets | sleepy eyes, blush, holds a heart (also the tie-break) |
 
+A clean counts for one and a half: every meal makes one dropping and one clean can clear several, so there are never more cleans than meals, and `fluffy` could otherwise never win.
+
+### Secret forms
+
+Four more forms come from a particular, kind way of caring before the pet is 96 hours old. None needs neglect or extra chores: each is something the family can already do for its own sake. If one fits, the pet has that `secretForm` instead; if several fit, the first in this table wins.
+
+| `secretForm` | How | Look |
+|---|---|---|
+| `starry` | at least 7 wishes granted | cape that flutters, holds a twinkling star |
+| `curious` | has eaten all six foods and played all three games | explorer hat, round glasses, neckerchief |
+| `blossom` | balanced care: of food (meals + snacks), plays, cleans and cuddles, the least is at least 4 and at least half of the most | peeks out of a flower |
+| `dreamy` | lights off from midnight or earlier until the morning on at least 3 nights, and ordinary care: at least 4 times food, and at least 4 plays and cuddles together | nightcap, cuddles a moon |
+
+`form` is still set, to what the pet would have been without the secret. Versions of the app from before the secret forms show that one, and so does an app that doesn't know a `secretForm` yet. A pet that is already an adult never changes, and there is no backfill.
+
+The game never explains these rules. How to play says that a few forms are secret, and the album hints at them. `cargo test every_form -- --nocapture` prints how often each form comes up in 1000 made-up households with ten kinds of habits.
+
+### Fur colours
+
+Every new egg has a `fur`, picked by the server when the egg is laid and kept for life. It shows from hatching; until then the API says null, so that it stays a surprise. Each colour has its own markings besides its tint, so they can be told apart without seeing colour.
+
+| `fur` | Chance | Markings |
+|---|---|---|
+| `honey` | 26% | the original look |
+| `snow` | 22% | white all over |
+| `cocoa` | 22% | brown with a light face and tummy |
+| `marmalade` | 18% | orange with stripes at the sides |
+| `cookie` | 8% | dark ears, grey round the eyes and on the tummy |
+| `midnight` | 4% | night blue with a light face and little stars |
+
+Pets from before the colours have none, and look like `honey`. An app that doesn't know a colour also shows `honey`.
+
+### The album
+
+The album belongs to the household and shows every form and colour it has raised, with a hint and only a silhouette for the rest. It opens from the diary, next to the treasure box. Nothing is stored for it: it is worked out from the household's pets, at home and in the Meadow. A form counts once a pet has grown into it, a colour once the pet has hatched. A pet with a `secretForm` counts for that one only. Tapping a found one shows who it was.
+
+When a pet is the household's first of its form, each phone that opens the app before it is 7 days old plays the growing-up hop once, with a line that links to the album. There is no push about it.
+
 ## New eggs and the Meadow
 
 **The egg.** From 14 days after hatching, an adult pet's household is offered a new egg (`eggOffered`). It sits beside the pet on the LCD and as one quiet line below the device. There is no badge, no reminder and no expiry, and ignoring it changes nothing. It is hidden while the lights are off, and when a present and a cake need the room.
@@ -96,7 +134,7 @@ The diary line ("A new egg turned up beside Hammi 🥚") and the push come from 
 
 **The farewell.** Every phone that has the app open sees the old pet hop, walk off to the right as the Meadow slides in, and then the new egg. About 6 seconds, happy rather than sad. With reduced motion the pet stands still beside a heart instead.
 
-**The Meadow** opens from the flower in the top left corner. Pets there are frozen: never ticked, no needs, no notifications, always happy, and nothing changes or deletes them. Cuddles only add diary lines (merged as usual), and their diary is never trimmed (the app shows its newest 500 lines). The scene is a wider LCD that scrolls sideways once it is crowded, with pets at three depths pottering about; from 21 to 7 by the device's clock they sleep in the grass. Tapping a pet, or its name below, shows its form, dates, age when it moved, favourite food if known, a Cuddle button and its diary.
+**The Meadow** opens from the flower in the top left corner. Pets there are frozen: never ticked, no needs, no notifications, always happy, and nothing changes or deletes them. Cuddles only add diary lines (merged as usual), and their diary is never trimmed (the app shows its newest 500 lines). The scene is a wider LCD that scrolls sideways once it is crowded, with pets at three depths pottering about; from 21 to 7 by the device's clock they sleep in the grass. Tapping a pet, or its name below, shows its form, colour, dates, age when it moved, favourite food if known, a Cuddle button and its diary.
 
 **What carries over:** the treasure box, and the daily gift, which stays one per member per day even with a new pet. Birthdays, special days, wishes and notifications follow the current pet.
 
@@ -190,10 +228,11 @@ POST   /api/household       { name } → { name, code }                  renames
 GET    /api/state           → PetView
 POST   /api/action          { type, pet?, won?, game?, food? } → { state: PetView, reaction }  409 if `pet` has moved to the Meadow
 POST   /api/gift            { pet? } → { item, isNew, state: PetView } 409 if already claimed today, or as for action
+GET    /api/album           → { pets: { id, name, form, secretForm, fur, hatchedAt, movedAt, favouriteFood }[] }  every hatched pet, first one first; movedAt is null for the one at home
 GET    /api/treasures       → { items: { item, count, firstFoundBy, firstFoundAt }[] }  found items only
 POST   /api/rename          { name, pet? } → PetView                   1–16 chars, not only invisible ones; 409 as for action
 POST   /api/egg             { pet, name } → PetView                    `pet` moves to the Meadow; 409 if it already has, or no egg is offered
-GET    /api/meadow          → { pets: { id, name, form, hatchedAt, movedAt, favouriteFood }[] }  first one first
+GET    /api/meadow          → { pets }  the same as in the album, but only those in the Meadow
 GET    /api/meadow/{id}     → { events }                               the newest 500 diary lines, newest first
 POST   /api/meadow/{id}/cuddle → { events }                            404 if this household has no such pet there
 GET    /api/push/key        → { publicKey }                            VAPID public key, base64url
@@ -208,6 +247,8 @@ type PetView = {
   name: string;
   stage: "egg" | "baby" | "kid" | "adult";
   form: "chonky" | "zoomy" | "fluffy" | "snuggly" | null;
+  secretForm: "blossom" | "dreamy" | "curious" | "starry" | null; // shown instead of form
+  fur: "honey" | "snow" | "cocoa" | "marmalade" | "cookie" | "midnight" | null; // null in an egg and in pets from before the colours
   hatchesAt: string | null;   // ISO 8601, only while egg
   ageDays: number;            // days since hatching, fractional
   fullness: number;           // 0–100 integers

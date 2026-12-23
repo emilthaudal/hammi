@@ -10,6 +10,8 @@ const DEMO: PetView = {
   name: "Hammi",
   stage: "baby",
   form: null,
+  secretForm: null,
+  fur: null,
   hatchesAt: null,
   ageDays: 0,
   fullness: 100,

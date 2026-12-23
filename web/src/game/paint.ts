@@ -1,15 +1,15 @@
 import type { Frame } from "./frame";
 
-export type Palette = { bg: string; ghost: string; mid: string; dark: string };
+/** `furs` are the tints in the order of `TINTS`: snow, cocoa, marmalade, cookie, midnight. */
+export type Palette = { bg: string; ghost: string; mid: string; dark: string; furs: string[] };
 
 export const PALETTES: Record<"light" | "dark", Palette> = {
-  light: { bg: "#c3cea0", ghost: "#b9c597", mid: "#7c8a63", dark: "#2b3424" },
-  dark: { bg: "#2c3327", ghost: "#30382b", mid: "#4f5a44", dark: "#97a57e" },
+  light: { bg: "#c3cea0", ghost: "#b9c597", mid: "#7c8a63", dark: "#2b3424", furs: ["#e6ead3", "#94724d", "#cf9147", "#7d8b8c", "#59628c"] },
+  dark: { bg: "#2c3327", ghost: "#30382b", mid: "#4f5a44", dark: "#97a57e", furs: ["#48523f", "#59452f", "#735528", "#46524f", "#373f63"] },
 };
 
-/** The frame at one pixel per cell, scaled up when it is painted. */
-const cells = document.createElement("canvas");
-const cellsCtx = cells.getContext("2d")!;
+/** Each screen's frame at one pixel per cell, scaled up when it is painted. WebKit draws late, so they can't share one. */
+const cellsOf = new WeakMap<CanvasRenderingContext2D, HTMLCanvasElement>();
 
 /** "#rrggbb" as the number that image data holds. */
 function abgr(hex: string): number {
@@ -19,11 +19,14 @@ function abgr(hex: string): number {
 
 /** Paints the frame at `scale` device pixels per LCD pixel, leaving a `gap` between cells. */
 export function paint(ctx: CanvasRenderingContext2D, f: Frame, scale: number, gap: number, pal: Palette) {
+  const cells = cellsOf.get(ctx) ?? document.createElement("canvas");
+  cellsOf.set(ctx, cells);
+  const cellsCtx = cells.getContext("2d")!;
   if (cells.width !== f.w || cells.height !== f.h) {
     cells.width = f.w;
     cells.height = f.h;
   }
-  const colours = [pal.ghost, pal.mid, pal.dark].map(abgr);
+  const colours = [pal.ghost, pal.mid, pal.dark, ...pal.furs].map(abgr);
   const image = cellsCtx.createImageData(f.w, f.h);
   const pixels = new Uint32Array(image.data.buffer);
   for (let i = 0; i < pixels.length; i++) pixels[i] = colours[f.px[i]];

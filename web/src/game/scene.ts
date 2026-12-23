@@ -296,7 +296,7 @@ export class Scene {
     if (this.mode === "stats") return this.drawStats(f, p);
     if (this.mode === "picker") return this.drawPicker(f, t);
     if (this.mode === "game" && this.game) {
-      const body = p.stage === "egg" ? S.BODIES.baby : bodyFor(p);
+      const body = bodyFor(p);
       if (this.hint && t - this.gameStart > HINT_MS) this.setHint(null);
       const won = this.game.render(f, t, { pet: p, body, hat: hatFor(p) });
       if (won !== null) {
@@ -316,7 +316,8 @@ export class Scene {
 
     let r = this.reaction;
     if (r && t - r.start > r.dur) r = this.reaction = null;
-    const e = r ? t - r.start : 0;
+    // A frame can carry a time from just before the tap that started the reaction.
+    const e = r ? Math.max(0, t - r.start) : 0;
 
     if (p.stage === "egg") return this.drawEgg(f, p, t, r?.kind === "egg");
     if (r?.kind === "hatch" && e < 1600) return this.drawEgg(f, p, t, true, true);

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::codes::Address;
 use crate::db::{self, Event, Household, Member, PushSub, Treasure, World};
-use crate::game::{Action, ActionKind, Food, Form, Game, Mood, Stage};
+use crate::game::{Action, ActionKind, Food, Form, Fur, Game, Mood, SecretForm, Stage};
 use crate::{gifts, Shared};
 
 pub fn router(state: Shared) -> Router {
@@ -27,6 +27,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/gift", post(gift))
         .route("/api/treasures", get(treasures))
         .route("/api/egg", post(accept_egg))
+        .route("/api/album", get(album))
         .route("/api/meadow", get(meadow))
         .route("/api/meadow/{id}", get(meadow_diary))
         .route("/api/meadow/{id}/cuddle", post(meadow_cuddle))
@@ -91,6 +92,10 @@ pub struct PetView {
     name: String,
     stage: Stage,
     form: Option<Form>,
+    /// Shown instead of `form`. Older versions of the app don't know it and show `form`.
+    secret_form: Option<SecretForm>,
+    /// None in an egg, and for a pet from before there were colours.
+    fur: Option<Fur>,
     hatches_at: Option<DateTime<Utc>>,
     age_days: f64,
     fullness: u8,
@@ -132,6 +137,8 @@ async fn view(w: &mut World, member_id: i64) -> ApiResult<PetView> {
         name: p.name.clone(),
         stage: p.stage,
         form: p.form,
+        secret_form: p.secret_form,
+        fur: p.fur.filter(|_| p.stage != Stage::Egg),
         hatches_at: p.hatches_at(),
         age_days: p.hatched_at.map_or(0.0, |h| (now - h).num_seconds().max(0) as f64 / 86_400.0),
         fullness: p.fullness.round() as u8,
@@ -380,32 +387,48 @@ async fn accept_egg(State(s): State<Shared>, who: Member, Json(req): Json<EggReq
     Ok(Json(state))
 }
 
+/// A pet that has hatched, now or before.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct MeadowPet {
+struct PetCard {
     id: i64,
     name: String,
     form: Option<Form>,
-    hatched_at: Option<DateTime<Utc>>,
-    moved_at: DateTime<Utc>,
+    secret_form: Option<SecretForm>,
+    fur: Option<Fur>,
+    hatched_at: DateTime<Utc>,
+    moved_at: Option<DateTime<Utc>>,
     favourite_food: Option<Food>,
 }
 
 #[derive(Serialize)]
-struct MeadowRes {
-    pets: Vec<MeadowPet>,
+struct PetsRes {
+    pets: Vec<PetCard>,
 }
 
-async fn meadow(State(s): State<Shared>, who: Member) -> ApiResult<Json<MeadowRes>> {
-    let pets = db::meadow(&s.pool, who.household_id).await?.into_iter().map(|(id, sqlx::types::Json(p), moved_at)| MeadowPet {
-        id,
-        name: p.name,
-        form: p.form,
-        hatched_at: p.hatched_at,
-        moved_at,
-        favourite_food: p.favourite_food.filter(|_| p.favourite_known),
-    });
-    Ok(Json(MeadowRes { pets: pets.collect() }))
+async fn hatched_pets(s: &Shared, who: &Member) -> ApiResult<impl Iterator<Item = PetCard>> {
+    let pets = db::pets(&s.pool, who.household_id).await?;
+    Ok(pets.into_iter().filter_map(|(id, sqlx::types::Json(p), moved_at)| {
+        Some(PetCard {
+            id,
+            name: p.name,
+            form: p.form,
+            secret_form: p.secret_form,
+            fur: p.fur,
+            hatched_at: p.hatched_at?,
+            moved_at,
+            favourite_food: p.favourite_food.filter(|_| p.favourite_known),
+        })
+    }))
+}
+
+/// Everyone the household has raised. The app works out the forms and colours it has seen from this.
+async fn album(State(s): State<Shared>, who: Member) -> ApiResult<Json<PetsRes>> {
+    Ok(Json(PetsRes { pets: hatched_pets(&s, &who).await?.collect() }))
+}
+
+async fn meadow(State(s): State<Shared>, who: Member) -> ApiResult<Json<PetsRes>> {
+    Ok(Json(PetsRes { pets: hatched_pets(&s, &who).await?.filter(|p| p.moved_at.is_some()).collect() }))
 }
 
 #[derive(Serialize)]

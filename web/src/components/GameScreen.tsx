@@ -2,13 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { api, ApiError, refusal, UnauthorizedError } from "../api";
 import { GAMES } from "../game/games/common";
+import { formOf } from "../game/looks";
 import { Scene } from "../game/scene";
 import { treasureName, withArticle } from "../game/treasures";
-import type { Session } from "../storage";
+import { sawFirst, setSawFirst, type Session } from "../storage";
 import { needsOf } from "../needs";
 import { timeAgo } from "../time";
 import type { ActionType, FoodId, GameId, PetView, TreasureId } from "../types";
 import { NEST_EGG_ROWS } from "../game/sprites";
+import { Album } from "./Album";
 import { Device, ICONS, type ButtonId } from "./Device";
 import { EggSheet } from "./EggSheet";
 import { GearIcon, PixelArt, PixelIcon } from "./Icons";
@@ -21,6 +23,8 @@ const POLL_MS = 5000;
 // The treasure appears on the LCD after the lid pops; the message follows it.
 const GIFT_MESSAGE_DELAY_MS = 1400;
 const NEWS_MS = 12_000;
+/** A pet grows up at 4 days. Whoever opens the app until this age still gets to see that it is a new form. */
+const NEW_FORM_DAYS = 7;
 
 const KEYS: Record<string, ButtonId> = {
   ArrowLeft: "A",
@@ -32,7 +36,7 @@ const KEYS: Record<string, ButtonId> = {
 };
 
 type Props = { session: Session; onLogout: () => void };
-type Panel = "log" | "treasures" | null;
+type Panel = "log" | "treasures" | "album" | null;
 
 function disabledFor(pet: PetView | null): boolean[] {
   return ICONS.map(({ id }) => {
@@ -53,6 +57,8 @@ export function GameScreen({ session, onLogout }: Props) {
   const [inMeadow, setInMeadow] = useState(false);
   /** The name of a pet that just moved to the Meadow. */
   const [moved, setMoved] = useState<string | null>(null);
+  /** Set for a while when the pet is the household's first of its form. */
+  const [firstForm, setFirstForm] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [gift, setGift] = useState<{ item: TreasureId; isNew: boolean } | null>(null);
   const [hint, setHint] = useState<GameId | null>(null);
@@ -83,6 +89,7 @@ export function GameScreen({ session, onLogout }: Props) {
       if (last && state.id < last.id) return;
       if (last && state.id > last.id) {
         setMoved(last.name);
+        setFirstForm(false);
         setShowEgg(false);
         setGift(null);
       }
@@ -118,13 +125,31 @@ export function GameScreen({ session, onLogout }: Props) {
   }, [refresh]);
 
   useEffect(() => {
-    if (!gift && !moved) return;
+    if (!gift && !moved && !firstForm) return;
     const id = setTimeout(() => {
       setGift(null);
       setMoved(null);
+      setFirstForm(false);
     }, NEWS_MS);
     return () => clearTimeout(id);
-  }, [gift, moved]);
+  }, [gift, moved, firstForm]);
+
+  const newAdult = pet?.stage === "adult" && pet.ageDays < NEW_FORM_DAYS ? pet.id : null;
+  useEffect(() => {
+    if (newAdult === null || sawFirst(newAdult)) return;
+    api
+      .album(session.token)
+      .then(({ pets }) => {
+        const grown = pets.find((p) => p.id === newAdult);
+        if (!grown || latestPet.current?.id !== newAdult) return;
+        setSawFirst(newAdult);
+        if (pets.some((p) => p.id !== newAdult && formOf(p) === formOf(grown))) return;
+        scene.react("grow");
+        setFirstForm(true);
+      })
+      // The next visit tries again.
+      .catch(() => undefined);
+  }, [newAdult, scene, session.token]);
 
   const act = useCallback(
     async (petId: number, type: ActionType, extra?: { won: number; game: GameId } | { food: FoodId }) => {
@@ -311,6 +336,14 @@ export function GameScreen({ session, onLogout }: Props) {
             </button>
           </p>
         )}
+        {firstForm && pet && (
+          <p className="gift-result">
+            {petName} is your first {formOf(pet)} hamster!{" "}
+            <button type="button" className="link inline" onClick={() => setPanel("album")}>
+              See album
+            </button>
+          </p>
+        )}
         {gift ? (
           <p className="gift-result">
             {petName} found you {withArticle(treasureName(gift.item))}!{gift.isNew && <span className="new">New!</span>}{" "}
@@ -344,8 +377,15 @@ export function GameScreen({ session, onLogout }: Props) {
         )}
       </div>
       {panel === "log" && pet && (
-        <LogPanel petName={petName} events={pet.events} onClose={() => setPanel(null)} onTreasures={() => setPanel("treasures")} />
+        <LogPanel
+          petName={petName}
+          events={pet.events}
+          onClose={() => setPanel(null)}
+          onTreasures={() => setPanel("treasures")}
+          onAlbum={() => setPanel("album")}
+        />
       )}
+      {panel === "album" && <Album token={session.token} onClose={() => setPanel(null)} onUnauthorized={onLogout} />}
       {panel === "treasures" && (
         <TreasureBox token={session.token} petName={petName} onClose={() => setPanel(null)} onUnauthorized={onLogout} />
       )}
