@@ -775,7 +775,9 @@ async fn the_live_pet_is_offered_an_egg_quietly_and_moves_with_everything() {
     };
     let (_, before, notify) = active_pet(&pg, household).await;
     assert_eq!((lines(id).await, &notify["pending"], &notify["last_sent"]), (199, &json!([]), &Value::Null));
-    assert_eq!(server.post(&token, "gift", json!({})).await.0, 200);
+    // An old version of the app sends no body.
+    let gift = reqwest::Client::new().post(format!("{}/api/gift", server.base)).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(gift.status(), 200);
     let treasures = server.get(&token, "treasures").await;
 
     for bad in ["", "   ", "seventeen letters"] {
@@ -834,6 +836,13 @@ async fn the_live_pet_is_offered_an_egg_quietly_and_moves_with_everything() {
     assert_eq!(state["celebration"]["text"], "Hooray!");
     let texts: Vec<&str> = state["events"].as_array().unwrap().iter().map(|e| e["text"].as_str().unwrap()).collect();
     assert_eq!(texts, ["Pip hatched!", "Emil found a little egg and named it Pip 🥚"]);
+
+    // Someone who still has today's gift gets it from the new pet, if they say so.
+    let maja = server.login("a", "Maja").await;
+    for stale in [json!({}), json!({ "pet": id })] {
+        assert_eq!(server.post(&maja, "gift", stale).await.0, 409);
+    }
+    assert_eq!(server.post(&maja, "gift", json!({ "pet": state["id"] })).await.0, 200);
     assert_eq!(stored().await, frozen);
 }
 

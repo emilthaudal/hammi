@@ -65,8 +65,8 @@ export const api = {
       body: { type, pet, ...extra },
     }),
 
-  /** Throws ApiError with status 409 when today's gift was already claimed. */
-  gift: (token: string) => request<GiftResult>("/api/gift", { method: "POST", token }),
+  /** Throws ApiError with status 409 when today's gift was already claimed, or `pet` has moved to the Meadow. */
+  gift: (token: string, pet: number) => request<GiftResult>("/api/gift", { method: "POST", token, body: { pet } }),
 
   treasures: (token: string) => request<{ items: FoundTreasure[] }>("/api/treasures", { token }),
 

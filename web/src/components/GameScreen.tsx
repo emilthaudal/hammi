@@ -173,11 +173,11 @@ export function GameScreen({ session, onLogout }: Props) {
     [scene, session.token, fail, update, refresh],
   );
 
-  const claimGift = useCallback(async () => {
+  const claimGift = useCallback(async (petId: number) => {
     if (busy.current) return;
     busy.current = true;
     try {
-      const res = await api.gift(session.token);
+      const res = await api.gift(session.token, petId);
       if (latestPet.current && res.state.id < latestPet.current.id) return;
       scene.applyGift(res.state, res.item, res.isNew);
       update(res.state);
@@ -202,7 +202,11 @@ export function GameScreen({ session, onLogout }: Props) {
         setShowEgg(false);
         await refresh();
         setToast(e.message);
-      } else return refusal(e) ?? "Couldn't start the egg. Try again in a moment.";
+      } else {
+        // The answer can get lost after the pet moved. Then the new state brings the farewell and closes the sheet.
+        await api.state(session.token).then(update, () => undefined);
+        if (latestPet.current?.id === petId) return refusal(e) ?? "Couldn't start the egg. Try again in a moment.";
+      }
     }
     return null;
   };
@@ -245,7 +249,7 @@ export function GameScreen({ session, onLogout }: Props) {
     if (scene.mode === "picker" || scene.mode === "game") return scene.touch(fx, fy, down);
     if (!down) return;
     if (scene.mode === "stats") return scene.nextStatsPage(false) || scene.setMode("idle");
-    if (scene.hitsPresent(fx, fy)) return claimGift();
+    if (pet && scene.hitsPresent(fx, fy)) return claimGift(pet.id);
     if (scene.hitsEgg(fx, fy)) return setShowEgg(true);
     if (pet) act(pet.id, "pet");
   };
@@ -350,7 +354,7 @@ export function GameScreen({ session, onLogout }: Props) {
         ) : (
           pet?.giftAvailable &&
           pet.stage !== "egg" && (
-            <button type="button" className="gift-button" onClick={claimGift}>
+            <button type="button" className="gift-button" onClick={() => claimGift(pet.id)}>
               <span className="badge" aria-hidden="true" />
               A gift from {petName}! Open it
             </button>
