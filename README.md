@@ -27,6 +27,8 @@ Log in with the code `hammi` and any name.
 
 Push notifications need VAPID keys: run `cargo run -- gen-vapid` in `server/` and export the two printed variables before starting the server. Browsers only allow push on `localhost` or HTTPS.
 
+Time the hot paths with `scripts/bench.sh`, which needs the same Postgres. `FUZZ_CASES=100` (with any `FUZZ_SEED`) makes `cargo test --release` in `server/` and `bun test fuzz` in `web/` try that many times more random cases.
+
 Run the tests with `cargo test` in `server/`. They create their own databases in the Postgres above; set `TEST_DATABASE_URL` to use another one. `bun test` in `web/` checks that every body can win the mini-games.
 
 ## Deploy (Railway)

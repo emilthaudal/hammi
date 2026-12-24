@@ -642,6 +642,42 @@ async fn control_characters_are_a_bad_request() {
     assert_eq!(server.post(&token, "push/unsubscribe", json!({ "endpoint": "a\0b" })).await.0, 400);
 }
 
+/// How long the app's most frequent requests take, see scripts/bench.sh.
+#[tokio::test]
+#[ignore = "a benchmark, see scripts/bench.sh"]
+async fn bench_requests() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let home = add_household(&pg, "a", &adult(Utc::now())).await;
+    let token = server.login("a", "Emil").await;
+    sqlx::query(
+        "INSERT INTO events (household_id, pet_id, at, who, text)
+         SELECT $1, id, now(), 'Emil', 'Emil gave Nibbles a strawberry ' || n FROM pets, generate_series(1, 199) n WHERE household_id = $1",
+    )
+    .bind(home)
+    .execute(&pg)
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+    for (name, path, body) in [("GET /api/state", "state", None), ("POST /api/action", "action", Some(json!({ "type": "lights" })))] {
+        let mut times = Vec::new();
+        for _ in 0..1_100 {
+            let url = format!("{}/api/{path}", server.base);
+            let request = match &body {
+                Some(body) => client.post(url).json(body),
+                None => client.get(url),
+            };
+            let began = std::time::Instant::now();
+            request.bearer_auth(&token).send().await.unwrap().error_for_status().unwrap().bytes().await.unwrap();
+            times.push(began.elapsed());
+        }
+        // The first ones warm up.
+        times.drain(..100);
+        times.sort();
+        println!("{name}: median {:?}, p95 {:?}", times[times.len() / 2], times[times.len() * 95 / 100]);
+    }
+}
+
 /// Seeded random requests. `FUZZ_CASES` multiplies how many and `FUZZ_SEED` picks other ones.
 #[tokio::test]
 async fn random_requests_never_break_the_server() {

@@ -1,5 +1,7 @@
 mod admin;
 mod api;
+#[cfg(test)]
+mod bench;
 mod codes;
 mod db;
 mod friends;
