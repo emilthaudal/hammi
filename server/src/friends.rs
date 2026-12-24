@@ -38,8 +38,16 @@ pub fn shown(name: &str) -> String {
         .chars()
         .map(|c| if c.is_whitespace() { ' ' } else { c })
         .filter(|&c| {
-            accents = if accent(c) { accents + 1 } else { 0 };
-            accents <= 2 && (matches!(c, ' ' | '\u{200D}' | '\u{FE0F}') || !crate::api::invisible(c))
+            let stays = c == ' ' || !crate::api::invisible(c);
+            if accent(c) {
+                accents += 1;
+                return accents <= 2;
+            }
+            // An invisible one in between doesn't end a tower of accents.
+            if stays {
+                accents = 0;
+            }
+            stays || matches!(c, '\u{200D}' | '\u{FE0F}')
         })
         .collect();
     shown.trim().to_string()
@@ -156,5 +164,9 @@ mod tests {
         assert_eq!(shown("Å\u{30A}se 👩\u{200D}🚀 ❤\u{FE0F} שלום"), "Å\u{30A}se 👩\u{200D}🚀 ❤\u{FE0F} שלום");
         assert_eq!(shown("\u{202E}emoH\u{2066} a\u{200B}b\u{2028}c\u{E0041}"), "emoH ab c");
         assert_eq!(shown(&format!("Z{}algo", "\u{301}".repeat(20))), "Z\u{301}\u{301}algo");
+        for between in ['\u{200B}', '\u{200D}', '\u{FE0F}'] {
+            let tower = format!("Z{}", format!("\u{301}\u{301}{between}").repeat(5));
+            assert_eq!(shown(&tower).matches('\u{301}').count(), 2, "{between:?}");
+        }
     }
 }
