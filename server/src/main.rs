@@ -3,6 +3,8 @@ mod api;
 mod codes;
 mod db;
 mod friends;
+#[cfg(test)]
+mod fuzz;
 mod game;
 mod gifts;
 mod notify;
