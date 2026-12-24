@@ -634,6 +634,12 @@ async fn control_characters_are_a_bad_request() {
         assert_eq!(server.post(&token, "rename", json!({ "name": unseen })).await.0, 400, "{unseen:?}");
     }
     assert_eq!(server.post(&token, "rename", json!({ "name": "👩\u{200D}🚀 Bo" })).await.0, 200);
+    // Postgres can't store NUL, so it must not get that far.
+    for (p256dh, auth) in [("p\0", "a"), ("p", "a\0")] {
+        let sub = json!({ "endpoint": "https://fcm.googleapis.com/a", "keys": { "p256dh": p256dh, "auth": auth } });
+        assert_eq!(server.post(&token, "push/subscribe", sub).await.0, 400);
+    }
+    assert_eq!(server.post(&token, "push/unsubscribe", json!({ "endpoint": "a\0b" })).await.0, 400);
 }
 
 /// Add a household with an adult pet.
