@@ -889,6 +889,9 @@ async fn subscribe(State(s): State<Shared>, who: Member, Json(req): Json<Subscri
     if !push::known_service(&req.endpoint, &s.push_hosts) {
         return Err(bad_request("Hammi can't send notifications to this browser."));
     }
+    for key in [&req.keys.p256dh, &req.keys.auth] {
+        clean_text("subscription", key)?;
+    }
     let sub = PushSub { endpoint: req.endpoint, p256dh: req.keys.p256dh, auth: req.keys.auth };
     let _turn = turn(&s, who.household_id).await?;
     db::upsert_push_sub(&s.pool, &who, &sub).await?;
@@ -901,7 +904,8 @@ struct UnsubscribeReq {
 }
 
 async fn unsubscribe(State(s): State<Shared>, who: Member, Json(req): Json<UnsubscribeReq>) -> ApiResult<StatusCode> {
+    let endpoint = clean_text("subscription", &req.endpoint)?;
     let _turn = turn(&s, who.household_id).await?;
-    db::delete_push_sub(&s.pool, who.household_id, &req.endpoint).await?;
+    db::delete_push_sub(&s.pool, who.household_id, endpoint).await?;
     Ok(StatusCode::NO_CONTENT)
 }

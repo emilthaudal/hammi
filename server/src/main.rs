@@ -1,8 +1,12 @@
 mod admin;
 mod api;
+#[cfg(test)]
+mod bench;
 mod codes;
 mod db;
 mod friends;
+#[cfg(test)]
+mod fuzz;
 mod game;
 mod gifts;
 mod notify;

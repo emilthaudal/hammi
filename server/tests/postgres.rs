@@ -634,6 +634,145 @@ async fn control_characters_are_a_bad_request() {
         assert_eq!(server.post(&token, "rename", json!({ "name": unseen })).await.0, 400, "{unseen:?}");
     }
     assert_eq!(server.post(&token, "rename", json!({ "name": "👩\u{200D}🚀 Bo" })).await.0, 200);
+    // Postgres can't store NUL, so it must not get that far.
+    for (p256dh, auth) in [("p\0", "a"), ("p", "a\0")] {
+        let sub = json!({ "endpoint": "https://fcm.googleapis.com/a", "keys": { "p256dh": p256dh, "auth": auth } });
+        assert_eq!(server.post(&token, "push/subscribe", sub).await.0, 400);
+    }
+    assert_eq!(server.post(&token, "push/unsubscribe", json!({ "endpoint": "a\0b" })).await.0, 400);
+}
+
+/// How long the app's most frequent requests take, see scripts/bench.sh.
+#[tokio::test]
+#[ignore = "a benchmark, see scripts/bench.sh"]
+async fn bench_requests() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let home = add_household(&pg, "a", &adult(Utc::now())).await;
+    let token = server.login("a", "Emil").await;
+    sqlx::query(
+        "INSERT INTO events (household_id, pet_id, at, who, text)
+         SELECT $1, id, now(), 'Emil', 'Emil gave Nibbles a strawberry ' || n FROM pets, generate_series(1, 199) n WHERE household_id = $1",
+    )
+    .bind(home)
+    .execute(&pg)
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+    for (name, path, body) in [("GET /api/state", "state", None), ("POST /api/action", "action", Some(json!({ "type": "lights" })))] {
+        let mut times = Vec::new();
+        for _ in 0..1_100 {
+            let url = format!("{}/api/{path}", server.base);
+            let request = match &body {
+                Some(body) => client.post(url).json(body),
+                None => client.get(url),
+            };
+            let began = std::time::Instant::now();
+            request.bearer_auth(&token).send().await.unwrap().error_for_status().unwrap().bytes().await.unwrap();
+            times.push(began.elapsed());
+        }
+        // The first ones warm up.
+        times.drain(..100);
+        times.sort();
+        println!("{name}: median {:?}, p95 {:?}", times[times.len() / 2], times[times.len() * 95 / 100]);
+    }
+}
+
+/// Seeded random requests. `FUZZ_CASES` multiplies how many and `FUZZ_SEED` picks other ones.
+#[tokio::test]
+async fn random_requests_never_break_the_server() {
+    use rand::{rngs::StdRng, RngExt, SeedableRng};
+    let env = |key, default| std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let (times, seed): (u64, u64) = (env("FUZZ_CASES", 1), env("FUZZ_SEED", 1));
+    let mut rng = StdRng::seed_from_u64(seed);
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[("PUSH_HOSTS", "push.example")]).await;
+    let mut pet = adult(Utc::now());
+    pet["care"]["meals"] = json!(1);
+    let home = add_household(&pg, "a", &pet).await;
+    let friend = add_household(&pg, "b", &adult(Utc::now())).await;
+    let token = server.login("a", "Emil").await;
+    let keys: (String, String) =
+        sqlx::query_as("SELECT start_key, friend_key FROM households WHERE id = $1").bind(friend).fetch_one(&pg).await.unwrap();
+
+    // Each route with the fields it reads.
+    let routes: &[(&str, &[&str])] = &[
+        ("code", &["code"]),
+        ("login", &["passcode", "name"]),
+        ("start", &["key", "token", "household", "name", "egg", "tz"]),
+        ("start/check", &["key"]),
+        ("household", &["name"]),
+        ("action", &["type", "won", "game", "food", "pet"]),
+        ("rename", &["name", "pet"]),
+        ("gift", &["pet", "known"]),
+        ("present", &[]),
+        ("hug", &["pet", "housemate"]),
+        ("egg", &["pet", "name", "stays", "housemate"]),
+        ("egg/start", &["pet", "name", "stays", "housemate"]),
+        ("housemate", &["pet", "insteadOf"]),
+        ("meadow/1/cuddle", &[]),
+        ("decorate", &["item", "at"]),
+        ("friends", &["key"]),
+        ("friends/check", &["key"]),
+        ("friends/ask", &["yes"]),
+        ("friends/answer", &["id", "yes"]),
+        ("friends/end", &["id"]),
+        ("push/subscribe", &["endpoint", "keys"]),
+        ("push/unsubscribe", &["endpoint"]),
+    ];
+    let client = reqwest::Client::new();
+    for case in 0..1_000 * times {
+        let text = |rng: &mut StdRng| -> String {
+            const PIECES: &[&str] = &["a", "Z", " ", "\0", "\n", "-", "'", "\"", "%", "\\", "é", "\u{301}", "\u{200b}", "\u{202e}", "🐹"];
+            (0..rng.random_range(0..40)).map(|_| PIECES[rng.random_range(0..PIECES.len())]).collect()
+        };
+        // Mostly what the field takes, so that requests get past the first check.
+        let value = |rng: &mut StdRng, field: &str| -> Value {
+            if rng.random_bool(0.3) {
+                let odd = [json!(null), json!(true), json!(-1), json!(0), json!(u64::MAX), json!(1.5), json!([1, 2]), json!({}), json!(text(rng))];
+                return odd[rng.random_range(0..odd.len())].clone();
+            }
+            let pick = |rng: &mut StdRng, from: &[&str]| json!(from[rng.random_range(0..from.len())]);
+            match field {
+                "pet" | "housemate" | "insteadOf" => json!(rng.random_range(0..6)),
+                "won" | "known" => json!(rng.random_range(0..300)),
+                "yes" | "stays" => json!(rng.random_bool(0.5)),
+                "at" => json!([rng.random_range(-2..1002), rng.random_range(-2..40_000)]),
+                "type" => pick(rng, &["meal", "snack", "play", "clean", "pet", "lights"]),
+                "game" => pick(rng, &["leftright", "catch", "jump"]),
+                "food" => pick(rng, &["seeds", "carrot", "corn", "sunflower", "strawberry", "peanut"]),
+                "tz" => pick(rng, &["Europe/Copenhagen", "America/Havana", "nowhere"]),
+                "item" => pick(rng, &["acorn", "crown", "nest"]),
+                "passcode" | "code" => pick(rng, &["a", "b", "ABCD-2345"]),
+                "key" => pick(rng, &[&keys.0, &keys.1, "x"]),
+                "token" => json!(hex::encode(rng.random::<[u8; 32]>())),
+                "endpoint" => json!(format!("https://push.example/{}", pick(rng, &["a", "b"]).as_str().unwrap())),
+                "keys" => json!({ "p256dh": text(rng), "auth": text(rng) }),
+                _ => json!(text(rng)),
+            }
+        };
+        let (path, fields) = routes[rng.random_range(0..routes.len())];
+        let mut body = serde_json::Map::new();
+        for field in fields {
+            if rng.random_bool(0.9) {
+                body.insert(field.to_string(), value(&mut rng, field));
+            }
+        }
+        let mut body = Value::Object(body).to_string();
+        if rng.random_bool(0.05) {
+            body.truncate(body.floor_char_boundary(rng.random_range(0..=body.len())));
+        }
+        let req = client.post(format!("{}/api/{path}", server.base)).bearer_auth(&token).header("content-type", "application/json");
+        let status = req.body(body.clone()).send().await.unwrap().status();
+        assert!(status.as_u16() < 500, "case {case} of seed {seed}: {path} {body} gave {status}\n{}", server.log());
+        if case % 100 == 0 {
+            // Back to a grown-up, so that there is an egg to take now and then.
+            set_pet(&pg, home, json!({ "stage": "adult" })).await;
+            assert!(server.get(&token, "state").await["mood"].is_string());
+        }
+    }
+    let log = server.log();
+    assert!(!log.contains("panicked") && !log.contains("ERROR"), "{log}");
 }
 
 /// Add a household with an adult pet.
