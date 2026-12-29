@@ -69,6 +69,8 @@ export type PetView = {
   housemate: PetCard | null;
   /** The name of a visitor whose present nobody has opened yet. */
   presentFrom: string | null;
+  /** Who looks after the pet while everyone is away. It needs nothing until someone does something. */
+  sitter: string | null;
 };
 
 /** Someone from the Meadow, or a friend's pet: then `from` is what its household is called, `stage` is set and `id` is 0. */

@@ -220,6 +220,22 @@ export function GameScreen({ session, onLogout }: Props) {
     }
   };
 
+  /** Takes over from the sitter. Anything else someone does has the same effect. */
+  const back = async () => {
+    if (busy.current || scene.mode === "game") return;
+    busy.current = true;
+    try {
+      update(await api.back(session.token));
+      scene.setMode("idle");
+      scene.react("happy");
+      setToast(null);
+    } catch (e) {
+      fail(e);
+    } finally {
+      busy.current = false;
+    }
+  };
+
   /** Today's own gift comes first, then the present that a visitor left. */
   const openGift = useCallback(async () => {
     const pet = latestPet.current;
@@ -464,6 +480,16 @@ export function GameScreen({ session, onLogout }: Props) {
             </button>
           </p>
         )}
+        {pet?.sitter && (
+          <div className="visit">
+            <p className="caption">
+              {pet.sitter} is looking after {petName}. No hurry!
+            </p>
+            <button type="button" className="chip hug" onClick={back}>
+              I'm back
+            </button>
+          </div>
+        )}
         {pet?.visitor && (
           <div className="visit">
             <p className="caption">
@@ -491,13 +517,13 @@ export function GameScreen({ session, onLogout }: Props) {
                 ? " is keeping the egg warm"
                 : pet.asleep
                   ? " is having a nap too"
-                  : pet.visitor
+                  : pet.visitor || pet.sitter
                     ? " is making room for the visit"
                     : pet.stage === "adult"
                       ? " lives here too, on the right"
                       : " lives here too"}
             </p>
-            {pet.stage !== "egg" && !pet.asleep && !pet.visitor && (
+            {pet.stage !== "egg" && !pet.asleep && !pet.visitor && !pet.sitter && (
               <button type="button" className="chip hug" aria-label={`Hug ${pet.housemate.name}`} onClick={() => hug(pet.housemate!.id)}>
                 <PixelArt rows={HEART_ROWS} />
                 Hug

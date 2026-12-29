@@ -53,7 +53,11 @@ export function HowToPlay({ petName }: { petName: string }) {
           <strong>bored</strong> (a wheel) or <strong>tired</strong> (a low battery).
         </p>
         <p>A pink dot on Meal, Play or Clean shows what would help most. Droppings mean it's time to clean.</p>
-        <p>Nothing bad happens if you're busy. {petName} just gets a bit sad until you're back.</p>
+        <p>
+          Nothing bad happens if you're busy. If nobody has time for a day or so, <strong>Granny Hazel</strong> comes to stay. {petName} is
+          in good paws then: it needs nothing, doesn't grow older without you, and sends no notifications. She goes home when you tap{" "}
+          <strong>I'm back</strong> or do anything with {petName}.
+        </p>
       </details>
 
       <details>

@@ -66,6 +66,7 @@ const view = (id: number): PetView => ({
   visitor: roll() < 0.3 ? { ...looks(), id: pick([0, 3]), stage: pick(["baby", "kid", "adult"]), from: maybe(() => "Home") ?? undefined } : null,
   housemate: roll() < 0.3 ? card(pick([1, 2])) : null,
   presentFrom: maybe(() => "Pip"),
+  sitter: roll() < 0.2 ? "Granny Hazel" : null,
 });
 
 test("the pet screen draws whatever happens", () => {

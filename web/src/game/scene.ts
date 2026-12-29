@@ -114,7 +114,7 @@ export class Scene {
   private reaction: ActiveReaction | null = null;
   /** The pet that is walking off to the Meadow; `start` is set by the first frame that shows it. */
   private leaving: { pet: PetView; start: number | null } | null = null;
-  /** Who is visiting, until it has walked out of view again. */
+  /** Who is visiting, or the sitter, until it has walked out of view again. */
   private guest: Critter | null = null;
   /** Who lives here too, until it has walked out of view. */
   private mate: Critter | null = null;
@@ -146,8 +146,8 @@ export class Scene {
     const prev = this.pet;
     this.pet = p;
     // A friend's pet has no id to tell it by, but the same looks give the same body.
-    const body = p.visitor && bodyFor(p.visitor);
-    if (body && body !== this.guest?.body) this.guest = { ...critter(p.visitor!.id, body, -1), x: W };
+    const body = p.visitor ? bodyFor(p.visitor) : p.sitter ? S.coat("granny", "cocoa") : null;
+    if (body && body !== this.guest?.body) this.guest = { ...critter(p.visitor?.id ?? 0, body, -1), x: W };
     // The pet that just made room for an egg stays where it stood, and anyone here when the app opens is here already.
     const mate = p.housemate;
     if (mate && prev?.id === mate.id) this.mate = { ...critter(mate.id, bodyFor(mate), -1), x: this.x };
@@ -453,13 +453,14 @@ export class Scene {
   private drawGuest(f: Frame, p: PetView, c: Critter, t: number, w: number, reacting: boolean) {
     const still = reducedMotion();
     const right = W - 1 - bodySize(c.body).w;
-    if (!p.visitor) c.min = c.max = W + 2;
+    const stays = p.visitor || p.sitter;
+    if (!stays) c.min = c.max = W + 2;
     else if (reacting) c.min = c.max = W - PEEK;
     else [c.min, c.max] = [right - this.spare(w, c), right];
 
     // Not through the housemate that is still on its way out.
     if (!this.mate) this.stroll(c, t);
-    if (!p.visitor && c.x >= c.min) this.guest = null;
+    if (!stays && c.x >= c.min) this.guest = null;
     else drawCritter(f, c, t, c.x, GROUND, { hat: hatFor(p), still });
   }
 

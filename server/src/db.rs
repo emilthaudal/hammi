@@ -14,7 +14,7 @@ use sqlx::{FromRow, PgConnection, PgExecutor, PgPool, Postgres, Row, Transaction
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::timeout;
 
-use crate::game::{self, Ctx, Form, Fur, Happening, Pet, SecretForm, SpecialDay, Stage, Visit};
+use crate::game::{self, Ctx, Form, Fur, Happening, Pet, SecretForm, SpecialDay, Stage, Visit, SITTER};
 use crate::notify::NotifyState;
 use crate::friends::shown;
 use crate::{codes, setup, Clock};
@@ -266,7 +266,7 @@ impl World {
     fn tick(&mut self, roll: &mut dyn FnMut() -> f64) -> Vec<Happening> {
         let in_meadow: Vec<i64> = self.meadow.iter().copied().filter(|id| Some(*id) != self.housemate).collect();
         let mut ctx = Ctx { tz: self.tz, special_days: &self.special_days, meadow: &in_meadow, friends: &self.friends, roll };
-        let happenings = self.pet.tick(self.now, &mut ctx);
+        let happenings = self.pet.live(self.now, &mut ctx);
         self.news |= !happenings.is_empty();
         happenings
     }
@@ -296,6 +296,7 @@ impl World {
                     Some(line) => line,
                     None => continue,
                 },
+                Happening::SitterCame => format!("{SITTER} came to look after {name} 🧺"),
                 Happening::Pooped | Happening::Wished(_) => continue,
             };
             self.add_event(self.pet.last_tick, &name, &text).await?;
@@ -367,6 +368,14 @@ impl World {
                 self.pet.enjoy_hug();
             }
             self.add_event(at, &name, &text).await?;
+        }
+        Ok(())
+    }
+
+    /// Someone is here and does something, so the sitter can go home.
+    pub async fn tended(&mut self, who: &str) -> Result<()> {
+        if self.pet.tended(self.now, self.tz) {
+            self.add_event(self.now, who, &format!("{who} is back, and {SITTER} went home 🧺")).await?;
         }
         Ok(())
     }

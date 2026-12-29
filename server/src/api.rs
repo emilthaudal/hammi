@@ -15,7 +15,7 @@ use tokio::time::timeout;
 use crate::codes::Address;
 use crate::db::{self, Decoration, Event, Guest, Household, Member, PushSub, Start, Treasure, Turn, World};
 use crate::friends::{self, Friends};
-use crate::game::{Action, ActionKind, Food, Form, Fur, Game, Mood, Pet, SecretForm, Stage};
+use crate::game::{Action, ActionKind, Food, Form, Fur, Game, Mood, Pet, SecretForm, Stage, SITTER};
 use crate::{gifts, push, Shared};
 
 pub fn router(state: Shared) -> Router {
@@ -28,6 +28,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/household", get(get_household).post(rename_household))
         .route("/api/state", get(get_state))
         .route("/api/action", post(action))
+        .route("/api/back", post(back))
         .route("/api/rename", post(rename))
         .route("/api/gift", post(gift))
         .route("/api/present", post(open_present))
@@ -145,6 +146,8 @@ pub struct PetView {
     housemate: Option<PetCard>,
     /// The name of a visitor whose present is still waiting for someone to open it.
     present_from: Option<String>,
+    /// Who looks after the pet while everyone is away. Time stands still for it until someone does something.
+    sitter: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -184,6 +187,7 @@ async fn view(w: &mut World, member_id: i64) -> ApiResult<PetView> {
         visitor,
         housemate,
         present_from,
+        sitter: p.sitter_since.map(|_| SITTER),
         wish: p.wish.map(|w| w.kind),
         favourite_food: p.favourite_food.filter(|_| p.favourite_known),
         celebration: p.celebration(now, w.tz, &w.special_days).map(|(kind, text)| Celebration { kind, text }),
@@ -197,7 +201,7 @@ async fn view(w: &mut World, member_id: i64) -> ApiResult<PetView> {
         grey_patch: p.grey_patch(),
         habit: p.habit(),
         hatches_at: p.hatches_at(),
-        age_days: p.hatched_at.map_or(0.0, |h| (now - h).num_seconds().max(0) as f64 / 86_400.0),
+        age_days: p.age(now).map_or(0.0, |age| age.num_seconds().max(0) as f64 / 86_400.0),
         fullness: p.fullness.round() as u8,
         fun: p.fun.round() as u8,
         energy: p.energy.round() as u8,
@@ -253,6 +257,13 @@ async fn open_world(s: &Shared, household_id: i64) -> ApiResult<World> {
     let turn = turn(s, household_id).await?;
     let mut w = World::open(&s.pool, &s.clock, household_id).await?;
     w.turn = Some(turn);
+    Ok(w)
+}
+
+/// The household's pet, for someone who is here to do something with it. If the sitter was here, she goes home.
+async fn tend(s: &Shared, who: &Member) -> ApiResult<World> {
+    let mut w = open_world(s, who.household_id).await?;
+    w.tended(&who.name).await?;
     Ok(w)
 }
 
@@ -454,7 +465,7 @@ async fn action(State(s): State<Shared>, who: Member, Json(req): Json<ActionReq>
             return Err(bad_request("that food doesn't go with that action"));
         }
     }
-    let mut w = open_world(&s, who.household_id).await?;
+    let mut w = tend(&s, &who).await?;
     check_pet(&w, req.pet)?;
     if matches!(req.kind, ActionKind::Meal | ActionKind::Snack) {
         w.pet.ensure_favourite(rand::random::<f64>());
@@ -470,6 +481,14 @@ async fn action(State(s): State<Shared>, who: Member, Json(req): Json<ActionReq>
     let state = view(&mut w, who.id).await?;
     w.commit().await?;
     Ok(Json(ActionRes { state, reaction: outcome.reaction }))
+}
+
+/// Take over from the sitter, without doing anything else.
+async fn back(State(s): State<Shared>, who: Member) -> ApiResult<Json<PetView>> {
+    let mut w = tend(&s, &who).await?;
+    let state = view(&mut w, who.id).await?;
+    w.commit().await?;
+    Ok(Json(state))
 }
 
 #[derive(Serialize)]
@@ -491,7 +510,7 @@ struct GiftReq {
 /// Older versions of the app send no body at all.
 async fn gift(State(s): State<Shared>, who: Member, req: Option<Json<GiftReq>>) -> ApiResult<Json<GiftRes>> {
     let Json(req) = req.unwrap_or_default();
-    let mut w = open_world(&s, who.household_id).await?;
+    let mut w = tend(&s, &who).await?;
     check_pet(&w, req.pet)?;
     if w.pet.stage == Stage::Egg {
         return Err(conflict(format!("{} hasn't hatched yet", w.pet.name)));
@@ -510,7 +529,7 @@ async fn gift(State(s): State<Shared>, who: Member, req: Option<Json<GiftReq>>) 
 
 /// Open the present that a visitor left for the household.
 async fn open_present(State(s): State<Shared>, who: Member) -> ApiResult<Json<GiftRes>> {
-    let mut w = open_world(&s, who.household_id).await?;
+    let mut w = tend(&s, &who).await?;
     let Some(visitor) = w.present_from().await? else {
         return Err(conflict("Someone already opened this one."));
     };
@@ -535,7 +554,7 @@ struct HugReq {
 
 /// Let the pet hug its visitor or its housemate.
 async fn hug(State(s): State<Shared>, who: Member, Json(req): Json<HugReq>) -> ApiResult<Json<PetView>> {
-    let mut w = open_world(&s, who.household_id).await?;
+    let mut w = tend(&s, &who).await?;
     check_pet(&w, Some(req.pet))?;
     if let Some(housemate) = req.housemate {
         check_housemate(&w, req.housemate)?;
@@ -584,7 +603,7 @@ fn check_housemate(w: &World, seen: Option<i64>) -> ApiResult<()> {
 /// Accept the new egg. The pet stays as its housemate, or moves to the Meadow, where any housemate then stays at home.
 async fn accept_egg(State(s): State<Shared>, who: Member, Json(req): Json<EggReq>) -> ApiResult<Json<PetView>> {
     let name = clean_name("name", &req.name, PET_NAME_MAX)?;
-    let mut w = open_world(&s, who.household_id).await?;
+    let mut w = tend(&s, &who).await?;
     check_pet(&w, Some(req.pet))?;
     if !w.pet.offers_egg(w.now) {
         return Err(conflict("There's no new egg yet."));
@@ -609,7 +628,7 @@ struct HousemateReq {
 
 /// Ask a pet to come home from the Meadow, or let the housemate go there. Asking for what is already so changes nothing.
 async fn change_housemate(State(s): State<Shared>, who: Member, Json(req): Json<HousemateReq>) -> ApiResult<Json<PetView>> {
-    let mut w = open_world(&s, who.household_id).await?;
+    let mut w = tend(&s, &who).await?;
     if req.pet != w.housemate {
         if req.pet.is_some_and(|id| !w.knows(id)) {
             return Err(nobody_there());
@@ -752,7 +771,7 @@ const PET_NAME_MAX: usize = 16;
 
 async fn rename(State(s): State<Shared>, who: Member, Json(req): Json<RenamePetReq>) -> ApiResult<Json<PetView>> {
     let name = clean_name("name", &req.name, PET_NAME_MAX)?;
-    let mut w = open_world(&s, who.household_id).await?;
+    let mut w = tend(&s, &who).await?;
     check_pet(&w, req.pet)?;
     let old = std::mem::replace(&mut w.pet.name, name.clone());
     w.add_event(w.now, &who.name, &format!("{} renamed {old} to {name}", who.name)).await?;
