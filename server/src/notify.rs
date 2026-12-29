@@ -56,11 +56,15 @@ impl NotifyState {
             };
             self.pending.push(Note { title: name.clone(), body });
         }
+        // Old news by the time someone is back.
+        if pet.sitter_since.is_some() {
+            self.pending.clear();
+        }
     }
 
     /// Notes to send right now, if any.
     pub fn due(&mut self, pet: &Pet, now: DateTime<Utc>, tz: Tz) -> Vec<Note> {
-        if is_quiet_hours(now, tz) {
+        if pet.sitter_since.is_some() || is_quiet_hours(now, tz) {
             return Vec::new();
         }
         if !self.pending.is_empty() {
@@ -116,6 +120,18 @@ mod tests {
         assert!(n.due(&p, at(13), TZ).is_empty(), "90 minute gap");
         assert!(n.due(&p, at(14), TZ).is_empty(), "hungry is on its 4h cooldown");
         assert_eq!(n.due(&p, at(16), TZ).len(), 1);
+    }
+
+    #[test]
+    fn says_nothing_while_the_sitter_is_here() {
+        let mut n = NotifyState::default();
+        let mut p = hungry_pet();
+        n.record(&p, &[Happening::Birthday(1)]);
+        p.sitter_since = Some(at(9));
+        n.record(&p, &[Happening::SitterCame]);
+        assert!(n.due(&p, at(12), TZ).is_empty());
+        p.sitter_since = None;
+        assert_eq!(n.due(&p, at(12), TZ)[0].body, "Hammi's tummy is rumbling 🌻", "and no old birthday afterwards");
     }
 
     #[test]

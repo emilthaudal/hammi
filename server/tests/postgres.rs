@@ -1025,6 +1025,32 @@ async fn two_servers_push_once_and_a_broken_pet_stops_nobody_else() {
     }
 }
 
+#[tokio::test]
+async fn the_sitter_stays_until_someone_does_something() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let days_ago = |days| Utc::now() - chrono::Duration::days(days);
+    let mut pet = adult(days_ago(3));
+    pet["tended_at"] = json!(days_ago(3));
+    let household = add_household(&pg, "a", &pet).await;
+    let token = server.login("a", "Emil").await;
+
+    let state = server.get(&token, "state").await;
+    assert_eq!((&state["sitter"], &state["fullness"], &state["mood"]), (&json!("Granny Hazel"), &json!(90), &json!("happy")));
+    assert_eq!(server.get(&token, "state").await["ageDays"], state["ageDays"], "looking doesn't send her home");
+    assert_eq!(diary(&pg, household, "Granny Hazel came%").await.len(), 1);
+
+    let (status, state) = server.post(&token, "back", json!(null)).await;
+    assert_eq!((status, &state["sitter"], &state["fullness"]), (StatusCode::OK, &json!(null), &json!(90)));
+    assert_eq!(server.post(&token, "back", json!(null)).await.0, 200);
+    assert_eq!(diary(&pg, household, "Emil is back%").await.len(), 1, "she goes home once");
+
+    set_pet(&pg, household, json!({ "sitter_since": days_ago(1) })).await;
+    let id = active_pet(&pg, household).await.0;
+    let (_, res) = server.post(&token, "action", json!({ "type": "meal", "pet": id })).await;
+    assert_eq!((&res["reaction"], &res["state"]["sitter"]), (&json!("yum"), &json!(null)), "any care does it too");
+}
+
 /// The pet that lives in production when the Meadow ships.
 fn live_pet() -> Value {
     let mut pet = adult(Utc::now() - chrono::Duration::minutes(3));
@@ -2593,7 +2619,7 @@ async fn the_live_pet_can_stay_home_with_the_egg() {
         sqlx::query_as("SELECT pet, notify, moved_to_meadow_at FROM pets WHERE id = $1").bind(id).fetch_one(&pg).await.unwrap()
     };
     let frozen = stored().await;
-    for (key, value) in pet.as_object().unwrap().iter().filter(|(key, _)| !["last_tick", "fullness", "fun", "energy"].contains(&key.as_str())) {
+    for (key, value) in pet.as_object().unwrap().iter().filter(|(key, _)| !["last_tick", "tended_at", "fullness", "fun", "energy"].contains(&key.as_str())) {
         assert_eq!(&frozen.0[key], value, "{key}");
     }
 

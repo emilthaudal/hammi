@@ -32,6 +32,7 @@ const DEMO: PetView = {
   visitor: null,
   housemate: null,
   presentFrom: null,
+  sitter: null,
 };
 
 /** The little screen and the name, above the card for logging in or starting a household. */

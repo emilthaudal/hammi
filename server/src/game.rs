@@ -35,6 +35,12 @@ const VISIT_LASTS: Duration = Duration::hours(2);
 /// At least this long between two visits; with the chance below that makes about one a week.
 const VISIT_GAP: Duration = Duration::days(4);
 const VISIT_CHANCE_PER_MINUTE: f64 = 1.0 / 1500.0;
+/// Who looks after the pet while everyone is away.
+pub const SITTER: &str = "Granny Hazel";
+/// How long nobody has done anything when she comes. More than a day, so someone who drops by once a day never meets her.
+const SITTER_AFTER: Duration = Duration::hours(30);
+/// Every stat while she is here. Well cared for, with room for a meal from whoever comes back.
+const SITTER_STATS: f64 = 90.0;
 /// The start of the clock minute that `t` is in.
 fn whole_minute(t: DateTime<Utc>) -> DateTime<Utc> {
     DateTime::from_timestamp(t.timestamp().div_euclid(60) * 60, 0).unwrap_or(t)
@@ -301,6 +307,15 @@ pub struct Pet {
     /// The latest visit from a friend's pet. Stored in a table of its own, see `friend_visits`.
     #[serde(skip)]
     pub friend_visit: Option<Visit>,
+    /// When anyone last did something. None for a pet from before there was a sitter.
+    #[serde(default)]
+    pub tended_at: Option<DateTime<Utc>>,
+    /// Since when the sitter is here. Time stands still for the pet until someone is back.
+    #[serde(default)]
+    pub sitter_since: Option<DateTime<Utc>>,
+    /// How long time stood still during earlier stays, which doesn't count towards its age.
+    #[serde(default)]
+    pub paused_ms: i64,
 }
 
 /// Something that happened during a tick, for the event log and notifications.
@@ -321,6 +336,8 @@ pub enum Happening {
     Visited(i64),
     /// The pet with this id came by from a friend's home, in this clock minute.
     FriendVisited(i64, DateTime<Utc>),
+    /// The sitter came to look after the pet.
+    SitterCame,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -502,6 +519,9 @@ impl Pet {
             takes_after: None,
             visit: None,
             friend_visit: None,
+            tended_at: None,
+            sitter_since: None,
+            paused_ms: 0,
         }
     }
 
@@ -515,13 +535,20 @@ impl Pet {
         let found = self.stage == Stage::Egg && self.egg_found_at.is_none();
         if found {
             self.egg_found_at = Some(now);
+            self.tended_at = Some(now);
         }
         found
     }
 
+    /// Time since it hatched, without the time that stood still.
+    pub fn age(&self, at: DateTime<Utc>) -> Option<Duration> {
+        let until = self.sitter_since.map_or(at, |since| since.min(at));
+        Some(until - self.hatched_at? - Duration::milliseconds(self.paused_ms))
+    }
+
     /// An adult that has been around for two weeks may move to the Meadow and make room for a new egg.
     pub fn offers_egg(&self, at: DateTime<Utc>) -> bool {
-        self.stage == Stage::Adult && self.hatched_at.is_some_and(|h| at - h >= NEW_EGG_AFTER)
+        self.stage == Stage::Adult && self.age(at).is_some_and(|age| age >= NEW_EGG_AFTER)
     }
 
     /// The egg that takes this pet's place, found by whoever accepted it.
@@ -530,6 +557,7 @@ impl Pet {
         let mut egg = Pet {
             name,
             egg_found_at: Some(now),
+            tended_at: Some(now),
             last_local_date: self.last_local_date,
             visit: self.visit.clone(),
             friend_visit: self.friend_visit.clone(),
@@ -661,7 +689,11 @@ impl Pet {
         if let Some(day) = SpecialDay::on(special_days, now.with_timezone(&tz).date_naive()) {
             return Some(("special", day.text.clone()));
         }
-        let age = now - self.hatched_at?;
+        // Time stands still, and a birthday would go on until someone is back.
+        if self.sitter_since.is_some() {
+            return None;
+        }
+        let age = self.age(now)?;
         let in_birthday_day = age >= Duration::days(7) && age.num_days() % 7 == 0;
         in_birthday_day.then(|| ("birthday", birthday_text(&self.name, (age.num_days() / 7) as u32)))
     }
@@ -675,6 +707,56 @@ impl Pet {
         } else {
             Mood::Sad
         }
+    }
+
+    /// Bring the pet up to `now`. When nobody has done anything for a while the sitter comes, and nothing happens after that.
+    pub fn live(&mut self, now: DateTime<Utc>, ctx: &mut Ctx) -> Vec<Happening> {
+        let due = *self.tended_at.get_or_insert(now) + SITTER_AFTER;
+        let mut out = Vec::new();
+        if self.sitter_since.is_none() {
+            out = self.tick(now.min(due.max(self.last_tick)), ctx);
+            while self.last_tick < now && !self.sitter_can_come(ctx.tz) {
+                out.extend(self.tick(now.min(self.last_tick + Duration::minutes(1)), ctx));
+            }
+            if self.last_tick >= due && self.sitter_can_come(ctx.tz) {
+                self.welcome_sitter();
+                out.push(Happening::SitterCame);
+            }
+        }
+        if self.sitter_since.is_some() {
+            self.last_tick = self.last_tick.max(now);
+        }
+        out
+    }
+
+    /// She doesn't wake anyone.
+    fn sitter_can_come(&self, tz: Tz) -> bool {
+        self.stage != Stage::Egg && !self.asleep && !is_night(self.last_tick, tz)
+    }
+
+    fn welcome_sitter(&mut self) {
+        let at = self.last_tick;
+        self.sitter_since = Some(at);
+        (self.fullness, self.fun, self.energy) = (SITTER_STATS, SITTER_STATS, SITTER_STATS);
+        self.poops = 0;
+        self.poops_due.clear();
+        self.wish = None;
+        self.lights_off = false;
+        self.groggy_since = None;
+        self.end_visit(at);
+    }
+
+    /// Someone is here and does something. Time goes on if the sitter was here; returns whether she was.
+    pub fn tended(&mut self, now: DateTime<Utc>, tz: Tz) -> bool {
+        self.tended_at = Some(now);
+        let Some(since) = self.sitter_since.take() else { return false };
+        self.paused_ms += (now - since).num_milliseconds();
+        // Today began while she was here, and with the lights on.
+        self.last_local_date = Some(now.with_timezone(&tz).date_naive());
+        self.tucked_in = false;
+        // At night it stays up for a moment, to see who is back.
+        self.groggy_since = is_night(now, tz).then_some(now);
+        true
     }
 
     /// Advance the simulation to `now` in steps of at most one minute.
@@ -804,8 +886,7 @@ impl Pet {
             }
         }
 
-        if let Some(hatched) = self.hatched_at {
-            let age = at - hatched;
+        if let Some(age) = self.age(at) {
             if self.stage == Stage::Baby && age >= Duration::hours(KID_AT_HOURS) {
                 self.stage = Stage::Kid;
                 out.push(Happening::Grew(Stage::Kid));
@@ -1599,6 +1680,89 @@ mod tests {
         }
         println!("{:24}{}", "all", total.map(|n| format!("{n:>9}")).concat());
         assert!(total.iter().all(|n| *n >= 20), "{total:?}");
+    }
+
+    /// Lives with no wishes, special days or visits.
+    fn live(p: &mut Pet, now: DateTime<Utc>) -> Vec<Happening> {
+        p.live(now, &mut Ctx { tz: TZ, special_days: &[], meadow: &[], friends: &[], roll: &mut || 1.0 })
+    }
+
+    #[test]
+    fn a_sitter_comes_after_a_day_and_a_bit_and_time_stands_still() {
+        let mut p = hatched(noon());
+        p.tended(noon(), TZ);
+        assert!(!live(&mut p, noon() + Duration::minutes(29 * 60 + 59)).contains(&Happening::SitterCame));
+        assert!(p.fullness < 10.0 && p.sitter_since.is_none());
+
+        assert_eq!(live(&mut p, noon() + Duration::hours(30)), [Happening::SitterCame]);
+        assert_eq!((p.fullness, p.fun, p.energy, p.poops, p.mood()), (90.0, 90.0, 90.0, 0, Mood::Happy));
+        let before = p.clone();
+
+        let back = noon() + Duration::days(60);
+        assert_eq!(live(&mut p, back), []);
+        assert_eq!(p.last_tick, back);
+        assert_eq!((p.stage, p.fullness, p.age(back)), (Stage::Kid, 90.0, before.age(before.last_tick)));
+        assert_eq!(p.celebration(back, TZ, &[]), None);
+
+        assert!(p.tended(back, TZ));
+        assert!(!p.tended(back, TZ), "she only leaves once");
+        live(&mut p, back + Duration::hours(1));
+        assert!((p.fullness - 84.0).abs() < 0.1 && p.stage == Stage::Kid, "it goes on from there");
+        assert_eq!(p.age(back + Duration::hours(1)), before.age(before.last_tick).map(|age| age + Duration::hours(1)));
+    }
+
+    #[test]
+    fn a_sitter_waits_until_morning_and_comes_at_the_same_time_after_a_long_downtime() {
+        let evening = noon() + Duration::hours(8);
+        let morning = noon() + Duration::minutes(43 * 60 + 30);
+        let mut p = hatched(noon());
+        live(&mut p, evening);
+        p.tended(evening, TZ);
+        let mut at_once = p.clone();
+        let mut now = evening;
+        while now < evening + Duration::days(4) {
+            now += Duration::minutes(1);
+            live(&mut p, now);
+            assert_eq!(p.sitter_since.is_some(), now >= morning, "at {now}");
+        }
+        live(&mut at_once, now);
+        assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::to_value(&at_once).unwrap());
+
+        // Back at night, it stays up for a moment.
+        let night = noon() + Duration::days(6) + Duration::hours(11);
+        live(&mut p, night);
+        p.tended(night, TZ);
+        live(&mut p, night + Duration::minutes(5));
+        assert!(!p.asleep);
+        live(&mut p, night + Duration::minutes(11));
+        assert!(p.asleep);
+    }
+
+    #[test]
+    fn coming_back_after_midnight_is_no_cosy_night_and_marks_no_day_late() {
+        let mut p = hatched(noon());
+        p.tended(noon(), TZ);
+        live(&mut p, noon() + Duration::hours(30));
+        let night = noon() + Duration::days(5) + Duration::hours(14);
+        live(&mut p, night);
+        p.tended(night, TZ);
+        p.a(ActionKind::Lights, 0, 0, night);
+        let days = SpecialDay::parse_list("06-07|hooray");
+        let ctx = &mut Ctx { tz: TZ, special_days: &days, meadow: &[], friends: &[], roll: &mut || 1.0 };
+        assert_eq!(p.live(night + Duration::hours(7), ctx), [Happening::FellAsleep, Happening::WokeUp]);
+        assert_eq!(p.care.cosy_nights, 0);
+    }
+
+    #[test]
+    fn a_sitter_leaves_eggs_alone_and_does_not_come_at_once_to_an_older_pet() {
+        let mut egg = Pet::new(noon(), 0.0);
+        live(&mut egg, noon() + Duration::days(9));
+        assert_eq!((egg.stage, egg.sitter_since), (Stage::Egg, None));
+
+        let mut p = hatched(noon());
+        p.tended_at = None;
+        live(&mut p, noon() + Duration::days(9));
+        assert_eq!(p.sitter_since, None, "nobody knows when it was last looked after, so it counts from now");
     }
 
     #[test]

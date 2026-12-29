@@ -2,7 +2,7 @@
 
 Hammi is a pet hamster inspired by the physical Tamagotchi, built as an installable web app (PWA). Each household looks after one pet at a time: everyone who signs in with the household's code shares it, on any device. A grown-up pet stays home as its big sibling when a new egg comes, or lives in the Meadow.
 
-The game is gentle. Neglect only makes Hammi sad; it never dies, gets sick or runs away, and a sad Hammi cheers up as soon as someone cares for it again. Every adult form is a good outcome.
+The game is gentle. Neglect only makes Hammi sad, and after a day or so a sitter takes over; it never dies, gets sick or runs away, and a sad Hammi cheers up as soon as someone cares for it again. Every adult form is a good outcome.
 
 ## Architecture
 
@@ -112,6 +112,14 @@ The egg starts hatching at the household's first sign-in. A new code stops the o
 **Mood** is derived: `score = avg(fullness, fun, energy) - 8 * poops`. `happy` ≥ 60, `okay` ≥ 30, otherwise `sad`. Sad is the floor.
 
 **Sleep.** Hammi falls asleep at 21:30 local time (`HAMMI_TZ`, default `Europe/Copenhagen`) and wakes at 07:30. During the day it takes a nap if energy drops below 10 and wakes when energy reaches 100. Lights switch back on automatically when Hammi wakes.
+
+**The sitter.** When nobody has done anything for 30 hours, Granny Hazel comes to look after Hammi. An action, gift, hug, new name for the pet, new egg or change of housemate counts. Opening the app doesn't, nor does anything in the Meadow or in Settings that isn't about the pet. 30 hours means that someone who drops by once a day never meets her. She waits until Hammi is awake and it is day, and never comes to an egg.
+
+- **Well cared for:** when she comes, fullness, fun and energy are set to 90, the cage is clean, and any wish or visit is over. A diary line says she came.
+- **Time stands still** after that (`sitter_since` in the pet's JSON): no stat drops, and there is no sleep, wish, visit, growing or birthday. The time she was here doesn't count towards the pet's age (`paused_ms`), so nobody misses how it grows up. A special day still shows in the app on its date, but gets no diary line or push if it began while she was here.
+- **No notifications** while she is here, and nothing is kept for later.
+- **Coming back:** on the LCD she potters about beside Hammi, and a line below says there is no hurry, with a button **I'm back**. That (`POST /api/back`), or anything else someone does, sends her home, with a diary line, and time goes on from there. At night Hammi stays up for a moment first, as if it was woken.
+- A pet from before there was a sitter counts from the first tick after the update (`tended_at`).
 
 **Waking Hammi.** A `pet` while Hammi sleeps wakes it up (`groggy` in PetView): yawny but happy to eat, play and cuddle. Each action resets a quiet timer; after 10 minutes with nobody doing anything (5 with the lights off) it falls asleep again. Once it's daytime and energy is at least 10 (morning came, or it was woken from a nap), it just stays awake. The lights stay as they are.
 
@@ -302,7 +310,7 @@ Four more (`daisychain`, `pinecone`, `nest`, `dandelion`) only come from visitor
 
 ## Notifications
 
-The server checks once a minute and sends at most one push per 90 minutes. Each kind has a 4-hour cooldown. No pushes between 22:00 and 08:00 local time, or while Hammi is asleep. All copy is gentle, never guilt-tripping.
+The server checks once a minute and sends at most one push per 90 minutes. Each kind has a 4-hour cooldown. No pushes between 22:00 and 08:00 local time, while Hammi is asleep, or while the sitter is here. All copy is gentle, never guilt-tripping.
 
 | Kind | Trigger | Copy |
 |---|---|---|
@@ -315,7 +323,7 @@ The server checks once a minute and sends at most one push per 90 minutes. Each 
 | birthday / special day | see Surprises | |
 | new egg | the pet passes 14 days | "Hammi is 2 weeks old today! 🎂 There's a new egg too, whenever you like 🥚" (one push with the birthday) |
 
-Milestone pushes (hatched, grew, birthday, new egg, special day) are queued through quiet hours and ignore the 90-minute limit.
+Milestone pushes (hatched, grew, birthday, new egg, special day) are queued through quiet hours, unless the sitter comes, and ignore the 90-minute limit.
 
 ## API
 
@@ -332,6 +340,7 @@ GET    /api/state           → PetView
 POST   /api/action          { type, pet?, won?, game?, food? } → { state: PetView, reaction }  409 if `pet` has made room for a new egg
 POST   /api/gift            { pet?, known? } → { item, isNew, state: PetView } 409 if already claimed today, or as for action
 POST   /api/hug             { pet, housemate? } → PetView              hugs the visitor, or the housemate with this id; 409 if that one isn't here (any more), or as for action
+POST   /api/back            → PetView                                  takes over from the sitter; changes nothing when she isn't here
 POST   /api/present         → { item, isNew, state: PetView }          a visitor's present; 409 if there is none (any more)
 GET    /api/album           → { pets: { id, name, form, secretForm, fur, patch, hatchedAt, movedAt, favouriteFood }[] }  every hatched pet, first one first; movedAt is null for those at home
 GET    /api/treasures       → { items: { item, count, firstFoundBy, firstFoundAt }[] }  found items only
@@ -386,6 +395,7 @@ type PetView = {
   visitor: (a pet as in the album) | { id: 0, name, from, stage, form, secretForm, fur, patch } | null; // here right now, from the Meadow or a friend; `from` is the friend's household
   housemate: (a pet as in the album) | null; // a former pet that lives here too
   presentFrom: string | null; // the name of the visitor whose present is waiting
+  sitter: string | null;      // who looks after the pet while everyone is away
 };
 ```
 

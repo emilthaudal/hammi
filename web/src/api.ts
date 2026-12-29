@@ -103,6 +103,9 @@ export const api = {
   hug: (token: string, pet: number, housemate?: number) =>
     request<PetView>("/api/hug", { method: "POST", token, body: { pet, housemate } }),
 
+  /** Takes over from the sitter. */
+  back: (token: string) => request<PetView>("/api/back", { method: "POST", token }),
+
   /** Opens what a visitor left. Throws ApiError with status 409 when someone else already did. */
   openPresent: (token: string) => request<GiftResult>("/api/present", { method: "POST", token }),
 

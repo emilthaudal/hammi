@@ -382,7 +382,42 @@ const starry: Body = {
   step: 300,
 };
 
-export const BODIES = { baby, kid } as const;
+const grannyRows = (feet: string) => [
+  ".##.........##.",
+  "#++#.#####.#++#",
+  "#+##+++++++##+#",
+  ".#+++++++++++#.",
+  "#ooooooooooooo#",
+  "#ooooooooooooo#",
+  "#ooooooooooooo#",
+  "#ooooooooooooo#",
+  "#ooooooooooooo#",
+  "#ooooooooooooo#",
+  "#ooooooooooooo#",
+  ".#ooooooooooo#.",
+  "#ooooooooooooo#",
+  "#ooooooooooooo#",
+  ".#ooooooooooo#.",
+  "..###########..",
+  feet,
+];
+const roundGlasses = bitmap([".###...###.", "#www#.#www#", "#www###www#", "#www#.#www#", ".###...###."]);
+const shawl = bitmap(["#lllllllllll#", ".##lllplll##.", "...##lpl##...", ".....###....."]);
+const mobCap: Hat = {
+  bmp: bitmap(["...#####...", ".##wwwww##.", "#wwwwwwwww#", "#ppppppppp#", ".#########."]),
+  x: 5,
+};
+
+/** The sitter, who looks after the pet while everyone is away. */
+const granny: Body = {
+  frames: [bitmap(grannyRows("..##.......##..")), bitmap(grannyRows("...##.....##..."))],
+  worn: [[[roundGlasses, 2, 4], [shawl, 1, 11]], [[roundGlasses, 2, 4], [shawl, 1, 11]]],
+  cap: mobCap,
+  face: { cx: 7, eyeY: 6, eyeL: 4, eyeW: 1, eyeH: 2, mouthY: 9, cheekY: 9 },
+  step: 520,
+};
+
+export const BODIES = { baby, kid, granny } as const;
 export const ADULTS: Record<Form | SecretForm, Body> = { chonky, zoomy, fluffy, snuggly, blossom, dreamy, curious, starry };
 
 // --- Fur colours. Each colours the whole body and has pink cheeks; see `furs` in `PALETTES`.
@@ -434,7 +469,7 @@ export function coat(name: keyof typeof BODIES | keyof typeof ADULTS, fur: Fur |
   const key = `${name} ${fur} ${patch}`;
   const known = coats.get(key);
   if (known) return known;
-  const plain = name === "baby" || name === "kid" ? BODIES[name] : ADULTS[name];
+  const plain = name in BODIES ? BODIES[name as keyof typeof BODIES] : ADULTS[name as keyof typeof ADULTS];
   const mark = fur ? MARKINGS[fur] : undefined;
   const base = mark && COATS[fur!];
   const { cx, eyeL, eyeW, eyeY, eyeH, cheekY = eyeY + eyeH } = plain.face;

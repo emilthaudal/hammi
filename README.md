@@ -2,7 +2,7 @@
 
 *Hammi* is a Tamagotchi-inspired pet hamster you keep on your phone. It hatches from an egg, grows up over four days, and gets hungry, bored and sleepy in real time, even when the app is closed. Everyone in the household shares the same Hammi. After two weeks a new egg turns up, and whenever you like, the grown-up pet becomes its big sibling at home, or lives in the Meadow and can be visited there. Now and then someone from the Meadow comes by with a present, and so do the pets of households you are friends with.
 
-It's a gentle game: if Hammi is neglected it only gets sad, and it cheers up as soon as someone looks after it again.
+It's a gentle game: if Hammi is neglected it only gets sad, and it cheers up as soon as someone looks after it again. If nobody has time for a day or so, Granny Hazel comes to look after it until you're back.
 
 Game rules, API and configuration are in [docs/DESIGN.md](docs/DESIGN.md).
 
