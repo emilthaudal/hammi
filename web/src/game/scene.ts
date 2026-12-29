@@ -373,6 +373,8 @@ export class Scene {
     const e = r ? Math.max(0, t - r.start) : 0;
 
     if (p.stage === "egg" || p.asleep || p.lightsOff) this.guest = null;
+    // A hug for the housemate doesn't wait for someone who is on the way out.
+    if (r?.kind === "hug" && !r.from && p.housemate && !p.visitor) this.guest = null;
     // Nobody walks past a sleeping pet.
     if (p.asleep && this.mate?.id !== p.housemate?.id) this.mate = null;
     if (p.housemate && !this.mate && !this.guest) this.mate = { ...critter(p.housemate.id, bodyFor(p.housemate), -1), x: W };

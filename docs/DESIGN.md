@@ -113,10 +113,10 @@ The egg starts hatching at the household's first sign-in. A new code stops the o
 
 **Sleep.** Hammi falls asleep at 21:30 local time (`HAMMI_TZ`, default `Europe/Copenhagen`) and wakes at 07:30. During the day it takes a nap if energy drops below 10 and wakes when energy reaches 100. Lights switch back on automatically when Hammi wakes.
 
-**The sitter.** When nobody has done anything for 30 hours, Granny Hazel comes to look after Hammi. Opening the app isn't doing something; any action, gift, hug, rename, egg or change of housemate is. 30 hours means that someone who drops by once a day never meets her. She waits until Hammi is awake and it is day, and never comes to an egg.
+**The sitter.** When nobody has done anything for 30 hours, Granny Hazel comes to look after Hammi. An action, gift, hug, new name for the pet, new egg or change of housemate counts. Opening the app doesn't, nor does anything in the Meadow or in Settings that isn't about the pet. 30 hours means that someone who drops by once a day never meets her. She waits until Hammi is awake and it is day, and never comes to an egg.
 
 - **Well cared for:** when she comes, fullness, fun and energy are set to 90, the cage is clean, and any wish or visit is over. A diary line says she came.
-- **Time stands still** after that (`sitter_since` in the pet's JSON): no stat drops, and there is no sleep, wish, visit, growing or birthday. The time she was here doesn't count towards the pet's age (`paused_ms`), so nobody misses how it grows up. A special day still shows in the app on its date.
+- **Time stands still** after that (`sitter_since` in the pet's JSON): no stat drops, and there is no sleep, wish, visit, growing or birthday. The time she was here doesn't count towards the pet's age (`paused_ms`), so nobody misses how it grows up. A special day still shows in the app on its date, but gets no diary line or push if it began while she was here.
 - **No notifications** while she is here, and nothing is kept for later.
 - **Coming back:** on the LCD she potters about beside Hammi, and a line below says there is no hurry, with a button **I'm back**. That (`POST /api/back`), or anything else someone does, sends her home, with a diary line, and time goes on from there. At night Hammi stays up for a moment first, as if it was woken.
 - A pet from before there was a sitter counts from the first tick after the update (`tended_at`).

@@ -751,6 +751,9 @@ impl Pet {
         self.tended_at = Some(now);
         let Some(since) = self.sitter_since.take() else { return false };
         self.paused_ms += (now - since).num_milliseconds();
+        // Today began while she was here, and with the lights on.
+        self.last_local_date = Some(now.with_timezone(&tz).date_naive());
+        self.tucked_in = false;
         // At night it stays up for a moment, to see who is back.
         self.groggy_since = is_night(now, tz).then_some(now);
         true
@@ -1733,6 +1736,21 @@ mod tests {
         assert!(!p.asleep);
         live(&mut p, night + Duration::minutes(11));
         assert!(p.asleep);
+    }
+
+    #[test]
+    fn coming_back_after_midnight_is_no_cosy_night_and_marks_no_day_late() {
+        let mut p = hatched(noon());
+        p.tended(noon(), TZ);
+        live(&mut p, noon() + Duration::hours(30));
+        let night = noon() + Duration::days(5) + Duration::hours(14);
+        live(&mut p, night);
+        p.tended(night, TZ);
+        p.a(ActionKind::Lights, 0, 0, night);
+        let days = SpecialDay::parse_list("06-07|hooray");
+        let ctx = &mut Ctx { tz: TZ, special_days: &days, meadow: &[], friends: &[], roll: &mut || 1.0 };
+        assert_eq!(p.live(night + Duration::hours(7), ctx), [Happening::FellAsleep, Happening::WokeUp]);
+        assert_eq!(p.care.cosy_nights, 0);
     }
 
     #[test]
