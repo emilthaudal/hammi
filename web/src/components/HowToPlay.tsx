@@ -58,6 +58,9 @@ export function HowToPlay({ petName }: { petName: string }) {
           in good paws then: it needs nothing, doesn't grow older without you, and sends no notifications. She goes home when you tap{" "}
           <strong>I'm back</strong> or do anything with {petName}.
         </p>
+        <p>
+          Want a break now? Ask her to come in <strong>Settings</strong>.
+        </p>
       </details>
 
       <details>

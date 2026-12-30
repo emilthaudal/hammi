@@ -610,6 +610,11 @@ export function GameScreen({ session, onLogout }: Props) {
           friends={friends}
           onFriends={setFriends}
           onRenamed={update}
+          onSitter={(state) => {
+            update(state);
+            scene.setMode("idle");
+            setShowSettings(false);
+          }}
           onLogout={onLogout}
           onClose={() => setShowSettings(false)}
         />

@@ -115,6 +115,7 @@ The egg starts hatching at the household's first sign-in. A new code stops the o
 
 **The sitter.** When nobody has done anything for 30 hours, Granny Hazel comes to look after Hammi. An action, gift, hug, new name for the pet, new egg or change of housemate counts. Opening the app doesn't, nor does anything in the Meadow or in Settings that isn't about the pet. 30 hours means that someone who drops by once a day never meets her. She waits until Hammi is awake and it is day, and never comes to an egg.
 
+- **Asking her to come:** **Take a break** in Settings (`POST /api/sitter`) brings her at once, also at night or during a nap, when Hammi wakes up for her. The diary says who asked. It is for the whole household, like the pet.
 - **Well cared for:** when she comes, fullness, fun and energy are set to 90, the cage is clean, and any wish or visit is over. A diary line says she came.
 - **Time stands still** after that (`sitter_since` in the pet's JSON): no stat drops, and there is no sleep, wish, visit, growing or birthday. The time she was here doesn't count towards the pet's age (`paused_ms`), so nobody misses how it grows up. A special day still shows in the app on its date, but gets no diary line or push if it began while she was here.
 - **No notifications** while she is here, and nothing is kept for later.
@@ -340,6 +341,7 @@ GET    /api/state           → PetView
 POST   /api/action          { type, pet?, won?, game?, food? } → { state: PetView, reaction }  409 if `pet` has made room for a new egg
 POST   /api/gift            { pet?, known? } → { item, isNew, state: PetView } 409 if already claimed today, or as for action
 POST   /api/hug             { pet, housemate? } → PetView              hugs the visitor, or the housemate with this id; 409 if that one isn't here (any more), or as for action
+POST   /api/sitter          → PetView                                  asks the sitter to come now; changes nothing when she is here, 409 for an egg
 POST   /api/back            → PetView                                  takes over from the sitter; changes nothing when she isn't here
 POST   /api/present         → { item, isNew, state: PetView }          a visitor's present; 409 if there is none (any more)
 GET    /api/album           → { pets: { id, name, form, secretForm, fur, patch, hatchedAt, movedAt, favouriteFood }[] }  every hatched pet, first one first; movedAt is null for those at home

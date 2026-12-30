@@ -1051,6 +1051,30 @@ async fn the_sitter_stays_until_someone_does_something() {
     assert_eq!((&res["reaction"], &res["state"]["sitter"]), (&json!("yum"), &json!(null)), "any care does it too");
 }
 
+#[tokio::test]
+async fn the_sitter_comes_when_someone_asks() {
+    let (url, pg) = database().await;
+    let server = Server::start(&url, &[]).await;
+    let household = add_household(&pg, "a", &adult(Utc::now())).await;
+    let token = server.login("a", "Emil").await;
+    // A push that waits for the morning is old news after a break.
+    let waiting = json!({ "last_sent": null, "last_by_kind": {}, "pending": [{ "title": "Nibbles", "body": "old" }] });
+    sqlx::query("UPDATE pets SET notify = $1 WHERE household_id = $2").bind(&waiting).bind(household).execute(&pg).await.unwrap();
+
+    for _ in 0..2 {
+        let (status, state) = server.post(&token, "sitter", json!(null)).await;
+        assert_eq!((status, &state["sitter"], &state["fullness"]), (StatusCode::OK, &json!("Granny Hazel"), &json!(90)));
+    }
+    assert_eq!(diary(&pg, household, "Emil asked Granny Hazel%").await.len(), 1, "she comes once");
+    assert_eq!(active_pet(&pg, household).await.2["pending"], json!([]));
+
+    let (_, state) = server.post(&token, "back", json!(null)).await;
+    assert_eq!(state["sitter"], json!(null));
+
+    set_pet(&pg, household, json!({ "stage": "egg", "hatched_at": null, "egg_found_at": Utc::now() })).await;
+    assert_eq!(server.post(&token, "sitter", json!(null)).await.0, StatusCode::CONFLICT, "an egg needs nobody");
+}
+
 /// The pet that lives in production when the Meadow ships.
 fn live_pet() -> Value {
     let mut pet = adult(Utc::now() - chrono::Duration::minutes(3));
