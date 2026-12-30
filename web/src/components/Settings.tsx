@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, UnauthorizedError } from "../api";
+import { api, refusal, UnauthorizedError } from "../api";
 import { disablePush, enablePush, isIos, pushStatus, type PushStatus } from "../push";
 import type { Session } from "../storage";
 import type { Friends, Household, PetView } from "../types";
@@ -15,16 +15,19 @@ type Props = {
   friends: Friends | null;
   onFriends: (friends: Friends) => void;
   onRenamed: (pet: PetView) => void;
+  /** The sitter came, because someone asked her to. */
+  onSitter: (pet: PetView) => void;
   onLogout: () => void;
   onClose: () => void;
 };
 
-export function Settings({ session, pet, friends, onFriends, onRenamed, onLogout, onClose }: Props) {
+export function Settings({ session, pet, friends, onFriends, onRenamed, onSitter, onLogout, onClose }: Props) {
   const petName = pet?.name ?? "Hammi";
   const [household, setHousehold] = useState<Household | null>(null);
   const [householdError, setHouseholdError] = useState(false);
   const [push, setPush] = useState<PushStatus | "loading">("loading");
   const [pushError, setPushError] = useState<string | null>(null);
+  const [sitterError, setSitterError] = useState<string | null>(null);
 
   useEffect(() => {
     pushStatus(session.token)
@@ -55,6 +58,16 @@ export function Settings({ session, pet, friends, onFriends, onRenamed, onLogout
     }
   };
 
+  const callSitter = async () => {
+    setSitterError(null);
+    try {
+      onSitter(await api.callSitter(session.token));
+    } catch (err) {
+      if (err instanceof UnauthorizedError) return onLogout();
+      setSitterError(refusal(err) ?? "Couldn't reach Granny Hazel. Try again in a moment.");
+    }
+  };
+
   return (
     <Sheet labelledBy="settings-title" className="settings" onClose={onClose}>
         <header>
@@ -73,6 +86,27 @@ export function Settings({ session, pet, friends, onFriends, onRenamed, onLogout
             onSave={async (name) => onRenamed(await api.rename(session.token, pet.id, name))}
             onLogout={onLogout}
           />
+        )}
+
+        {pet && pet.stage !== "egg" && (
+          <div className="field">
+            <label>Take a break</label>
+            {pet.sitter ? (
+              <p className="muted small">
+                {pet.sitter} is looking after {petName}. Tap <strong>I'm back</strong> below the screen when you are.
+              </p>
+            ) : (
+              <>
+                <button type="button" className="btn" onClick={callSitter}>
+                  Ask Granny Hazel to come
+                </button>
+                <p className="muted small">
+                  She looks after {petName} until one of you is back. Nobody gets notifications meanwhile.
+                </p>
+              </>
+            )}
+            {sitterError && <p className="muted small">{sitterError}</p>}
+          </div>
         )}
 
         {household && (

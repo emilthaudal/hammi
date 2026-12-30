@@ -380,6 +380,15 @@ impl World {
         Ok(())
     }
 
+    /// Someone would like a break, so the sitter comes now.
+    pub async fn call_sitter(&mut self, who: &str) -> Result<()> {
+        if self.pet.call_sitter() {
+            self.notify.record(&self.pet, &[Happening::SitterCame]);
+            self.add_event(self.now, who, &format!("{who} asked {SITTER} to look after {} 🧺", self.pet.name)).await?;
+        }
+        Ok(())
+    }
+
     /// Hug whoever is visiting. Only the first hug of a visit is written down and makes both happier. False if nobody is here.
     pub async fn hug(&mut self, who: &str) -> Result<bool> {
         let elder = self.pet.visitor(self.now);

@@ -734,6 +734,16 @@ impl Pet {
         self.stage != Stage::Egg && !self.asleep && !is_night(self.last_tick, tz)
     }
 
+    /// Someone asks her to come now, whatever the time. Returns whether she did: not to an egg, and not when she is here.
+    pub fn call_sitter(&mut self) -> bool {
+        let comes = self.stage != Stage::Egg && self.sitter_since.is_none();
+        if comes {
+            (self.asleep, self.napping) = (false, false);
+            self.welcome_sitter();
+        }
+        comes
+    }
+
     fn welcome_sitter(&mut self) {
         let at = self.last_tick;
         self.sitter_since = Some(at);
@@ -1763,6 +1773,22 @@ mod tests {
         p.tended_at = None;
         live(&mut p, noon() + Duration::days(9));
         assert_eq!(p.sitter_since, None, "nobody knows when it was last looked after, so it counts from now");
+    }
+
+    #[test]
+    fn a_sitter_comes_at_once_when_asked_also_at_night() {
+        let mut p = hatched(noon());
+        p.tended(noon(), TZ);
+        let night = noon() + Duration::hours(11);
+        live(&mut p, night);
+        assert!(p.asleep);
+        assert!(p.call_sitter());
+        assert!(!p.call_sitter(), "she is here already");
+        assert_eq!((p.sitter_since, p.asleep, p.fullness, p.mood()), (Some(night), false, 90.0, Mood::Happy));
+        assert_eq!(live(&mut p, night + Duration::days(9)), []);
+        assert_eq!((p.asleep, p.fullness), (false, 90.0));
+
+        assert!(!Pet::new(noon(), 0.0).call_sitter());
     }
 
     #[test]

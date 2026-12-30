@@ -29,6 +29,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/state", get(get_state))
         .route("/api/action", post(action))
         .route("/api/back", post(back))
+        .route("/api/sitter", post(call_sitter))
         .route("/api/rename", post(rename))
         .route("/api/gift", post(gift))
         .route("/api/present", post(open_present))
@@ -481,6 +482,18 @@ async fn action(State(s): State<Shared>, who: Member, Json(req): Json<ActionReq>
     let state = view(&mut w, who.id).await?;
     w.commit().await?;
     Ok(Json(ActionRes { state, reaction: outcome.reaction }))
+}
+
+/// Ask the sitter to come now.
+async fn call_sitter(State(s): State<Shared>, who: Member) -> ApiResult<Json<PetView>> {
+    let mut w = open_world(&s, who.household_id).await?;
+    if w.pet.stage == Stage::Egg {
+        return Err(conflict(format!("{} hasn't hatched yet", w.pet.name)));
+    }
+    w.call_sitter(&who.name).await?;
+    let state = view(&mut w, who.id).await?;
+    w.commit().await?;
+    Ok(Json(state))
 }
 
 /// Take over from the sitter, without doing anything else.
